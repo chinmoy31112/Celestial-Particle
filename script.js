@@ -1926,39 +1926,15 @@ helixGroup.visible = false;
 solarGroup.add(helixGroup);
 
 const helixTrails = [];
-const helixNebulaData = [];
 let helixEnabled = false;
 let helixStarDrift = 0;
 let helixDriftMix = 0;
-let _helixNebulaPerpA = null;
-let _helixNebulaPerpB = null;
 let _helixDustMat = null;
-
-function createHelixNebulaTexture(rgbInner, rgbOuter) {
-    const size = 256;
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-    const c = size * 0.5;
-    const g = ctx.createRadialGradient(c, c, 0, c, c, c);
-    g.addColorStop(0.0, `rgba(${rgbInner}, 0.22)`);
-    g.addColorStop(0.38, `rgba(${rgbOuter}, 0.12)`);
-    g.addColorStop(0.75, `rgba(${rgbOuter}, 0.03)`);
-    g.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, size, size);
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.needsUpdate = true;
-    return tex;
-}
 
 function buildHelixMotionObjects() {
     const perpA = new THREE.Vector3(1, 0, 0);
     const perpB = new THREE.Vector3().crossVectors(HELIX_TRAVEL_DIR, perpA).normalize();
     perpA.crossVectors(perpB, HELIX_TRAVEL_DIR).normalize();
-    _helixNebulaPerpA = perpA;
-    _helixNebulaPerpB = perpB;
 
     // 1. 9 GPU-accelerated camera-facing glowing tapered ribbons (Sun + 8 planets)
     // Infinite smoothness, zero CPU shifting, identical corkscrews at 30/60/120/144 Hz!
@@ -2003,7 +1979,6 @@ function buildHelixMotionObjects() {
         const tailWidth = isSun ? 2.8 : 1.2;
         const mat = new THREE.ShaderMaterial({
             uniforms: {
-                uTime: sharedShaderUniforms.uTime,
                 uAngle: { value: orbitAngles[b] },
                 uOrbitR: { value: body.orbitR },
                 uIncSin: { value: incSin },
@@ -2053,8 +2028,6 @@ function buildHelixMotionObjects() {
                     sideDir = sLen > 0.0001 ? sideDir / sLen : vec3(1.0, 0.0, 0.0);
 
                     float width = mix(uHeadWidth, uTailWidth, pow(max(aS, 0.0001), 0.72));
-                    // Slight flare right behind the planet so it feels energized & attached
-                    width *= 1.0 + 0.55 * exp(-aS * 28.0);
                     wp.xyz += sideDir * aSide * width;
 
                     vS = aS;
@@ -2063,7 +2036,6 @@ function buildHelixMotionObjects() {
                 }
             `,
             fragmentShader: `
-                uniform float uTime;
                 uniform vec3 uColor;
                 uniform float uOpacity;
                 varying float vS;
@@ -2071,17 +2043,15 @@ function buildHelixMotionObjects() {
 
                 void main() {
                     float d = abs(vSide);
-                    // Crisp luminous inner filament + wide soft blooming aura
-                    float core = exp(-d * d * 18.0);
-                    float aura = exp(-d * d * 3.8) * 0.52;
-                    float pulse = 0.88 + 0.12 * sin(vS * 26.0 - uTime * 4.2);
-                    float headBoost = 1.0 + 0.85 * exp(-vS * 22.0);
-                    float tailFade = pow(max(0.0001, 1.0 - vS), 1.38);
+                    // Crisp, clean planet-colored filament with smooth fade and zero bright flash blobs
+                    float core = exp(-d * d * 20.0);
+                    float softEdge = exp(-d * d * 5.2) * 0.34;
+                    float tailFade = pow(max(0.0001, 1.0 - vS), 1.32);
 
-                    vec3 col = mix(uColor, vec3(1.0, 0.98, 0.94), core * 0.58 * headBoost);
-                    float alpha = (core * 0.95 + aura) * tailFade * pulse * uOpacity;
+                    vec3 col = mix(uColor, vec3(1.0, 0.99, 0.96), core * 0.32);
+                    float alpha = (core * 0.92 + softEdge) * tailFade * uOpacity;
                     if (alpha < 0.004) discard;
-                    gl_FragColor = vec4(col * (0.95 + 0.45 * core), alpha);
+                    gl_FragColor = vec4(col, alpha);
                 }
             `,
             transparent: true,
@@ -2097,30 +2067,7 @@ function buildHelixMotionObjects() {
         helixTrails.push({ mesh, mat, turnSpan, trailLen: isSun ? HELIX_TRAIL_LENGTH * 1.15 : HELIX_TRAIL_LENGTH });
     }
 
-    // 2. Vast soft interstellar nebula clouds passing behind the Solar System (real ISM depth)
-    const nebulaSpecs = [
-        { inner: '54, 168, 212', outer: '16, 78, 124', u: -220, v: 90, w: -320, size: 1280, speedMul: 0.42 },
-        { inner: '86, 138, 224', outer: '28, 52, 118', u: 290, v: -120, w: -720, size: 1460, speedMul: 0.34 },
-        { inner: '48, 160, 198', outer: '16, 68, 112', u: -340, v: -190, w: 420, size: 1320, speedMul: 0.48 },
-        { inner: '208, 148, 86', outer: '86, 46, 20', u: 80, v: 130, w: -540, size: 1080, speedMul: 0.38 },
-        { inner: '70, 158, 220', outer: '22, 64, 128', u: 320, v: 180, w: 860, size: 1520, speedMul: 0.36 },
-        { inner: '128, 96, 204', outer: '46, 32, 96', u: -240, v: 210, w: -1020, size: 1420, speedMul: 0.32 }
-    ];
-    for (const ns of nebulaSpecs) {
-        const nMat = new THREE.SpriteMaterial({
-            map: createHelixNebulaTexture(ns.inner, ns.outer),
-            blending: THREE.AdditiveBlending,
-            transparent: true,
-            depthWrite: false,
-            opacity: 0.52
-        });
-        const sprite = new THREE.Sprite(nMat);
-        sprite.scale.set(ns.size, ns.size, 1);
-        helixGroup.add(sprite);
-        helixNebulaData.push({ sprite, u: ns.u, v: ns.v, w: ns.w, speedMul: ns.speedMul });
-    }
-
-    // 3. Soft pinpoint interstellar cosmic dust & passing foreground stars (NO rain-like lines!)
+    // 2. Soft pinpoint interstellar cosmic dust & passing foreground stars (NO glowing cloud blobs!)
     const dustCount = isMobile ? 420 : 900;
     const dPos = new Float32Array(dustCount * 3);
     const dCol = new Float32Array(dustCount * 3);
@@ -2213,19 +2160,6 @@ function updateHelixMotion(dt) {
     helixStarDrift += HELIX_STREAM_SPEED * 2.4 * dt;
     if (_helixDustMat) {
         _helixDustMat.uniforms.uDrift.value = helixStarDrift;
-    }
-
-    // Drift vast interstellar nebula clouds smoothly backward for unmistakable galactic motion
-    const nebDrift = HELIX_STREAM_SPEED * 1.15 * dt;
-    for (let i = 0; i < helixNebulaData.length; i++) {
-        const nd = helixNebulaData[i];
-        nd.w -= nebDrift * nd.speedMul;
-        if (nd.w < -1350) nd.w += 2700;
-        nd.sprite.position.set(
-            _helixNebulaPerpA.x * nd.u + _helixNebulaPerpB.x * nd.v + HELIX_TRAVEL_DIR.x * nd.w,
-            _helixNebulaPerpA.y * nd.u + _helixNebulaPerpB.y * nd.v + HELIX_TRAVEL_DIR.y * nd.w,
-            _helixNebulaPerpA.z * nd.u + _helixNebulaPerpB.z * nd.v + HELIX_TRAVEL_DIR.z * nd.w
-        );
     }
 }
 
@@ -2374,17 +2308,21 @@ let ambientSpinY = 0;
 let lastHandPos = null;
 let smoothedHandPos = null;
 let activeHandLabel = null;
-const handEmaAlpha = isMobile ? 0.34 : 0.40;
-const handDeadZone = isMobile ? 0.0038 : 0.0028;
-const handSensitivity = isMobile ? 16 : 20;
-const handMaxDelta = 0.32;
-const handMaxVelocity = 0.22;
+const handDeadZone = isMobile ? 0.0040 : 0.0026;
+const handSensitivity = isMobile ? 18 : 20;
+const handMaxDelta = isMobile ? 0.45 : 0.32;
+const handMaxStep = 0.24;
+const handMaxVelocity = 0.20;
 const THUMBS_UP_HOLD_MS = 200;
-const THUMBS_UP_MIN_FRAMES = 3;
-const THUMBS_UP_RELEASE_GRACE_MS = 120;
+const THUMBS_UP_MIN_FRAMES = isMobile ? 2 : 3;
+const THUMBS_UP_RELEASE_GRACE_MS = isMobile ? 240 : 120;
 const THUMBS_UP_COOLDOWN_MS = 550;
-const MIN_HAND_SCORE = 0.70;
-const MIN_PALM_SIZE = 0.06;
+const MIN_HAND_SCORE = isMobile ? 0.62 : 0.70;
+const MIN_PALM_SIZE = isMobile ? 0.05 : 0.06;
+const HAND_LOST_GRACE_MS = isMobile ? 360 : 200;
+const PINCH_ENTER_DELTA = isMobile ? 0.028 : 0.032;
+const PINCH_ENTER_FRAMES = 2;
+const PINCH_HOLD_MS = isMobile ? 340 : 180;
 let thumbsUpDir = 0;
 let thumbsUpStartTime = 0;
 let thumbsUpFrames = 0;
@@ -2394,6 +2332,11 @@ let thumbsUpArmed = true;
 let expansionFactor = 0;
 let smoothedExpansion = 0;
 let prevNormPinch = null;
+let smoothedNormPinch = null;
+let pinchMoveFrames = 0;
+let pinchActive = false;
+let pinchLastMoveTime = 0;
+let handLastSeenTime = 0;
 let gestureZoomActive = false;
 let touchExpansion = 0;
 let userZoomOffset = 0;
@@ -2982,9 +2925,14 @@ window.addEventListener('resize', () => {
     }
 });
 
-// --- 12. MEDIAPIPE HAND TRACKING (STRICT ANTI-PHANTOM + ZERO ORBIT SHIFT) ---
+// --- 12. MEDIAPIPE HAND TRACKING (NATIVE GETUSERMEDIA LOOP, THROTTLED, ZERO GHOST LOOPS) ---
 let cameraEnabled = true;
-let cameraUtils = null;
+let cameraSessionId = 0;
+let frameSessionId = 0;
+let isSendingFrame = false;
+let handLoopRafId = null;
+let lastHandFrameTime = 0;
+const minHandFrameMs = isMobile ? 55 : 33; // ~18 FPS mobile / ~30 FPS desktop keeps WebGL silky
 let hands = null;
 let handTrackingInitialized = false;
 
@@ -3067,6 +3015,11 @@ function resetHandTrackingState() {
     smoothedHandPos = null;
     activeHandLabel = null;
     prevNormPinch = null;
+    smoothedNormPinch = null;
+    pinchMoveFrames = 0;
+    pinchActive = false;
+    pinchLastMoveTime = 0;
+    handLastSeenTime = 0;
     thumbsUpDir = 0;
     thumbsUpStartTime = 0;
     thumbsUpFrames = 0;
@@ -3076,6 +3029,7 @@ function resetHandTrackingState() {
 }
 
 function isThumbsUp(landmarks) {
+    if (pinchActive) return false;
     const wrist = landmarks[0];
     const indexMcp = landmarks[5];
     const { palmSize } = getPalmMetrics(landmarks);
@@ -3105,7 +3059,7 @@ function isThumbsUp(landmarks) {
         const pipDist = Math.hypot(wrist.x - pip.x, wrist.y - pip.y);
         const tipDist = Math.hypot(wrist.x - tip.x, wrist.y - tip.y);
         const tipToMcp = Math.hypot(tip.x - mcp.x, tip.y - mcp.y) / palmSize;
-        return tipDist < pipDist * 1.18 || tipToMcp < 0.65;
+        return tipDist < pipDist * 1.06 || tipToMcp < 0.56;
     };
 
     return (
@@ -3116,7 +3070,15 @@ function isThumbsUp(landmarks) {
     );
 }
 
+function stopCameraLoop() {
+    if (handLoopRafId !== null) {
+        cancelAnimationFrame(handLoopRafId);
+        handLoopRafId = null;
+    }
+}
+
 function stopWebcamTracks() {
+    stopCameraLoop();
     if (videoElement.srcObject) {
         videoElement.srcObject.getTracks().forEach((t) => t.stop());
         videoElement.srcObject = null;
@@ -3125,17 +3087,24 @@ function stopWebcamTracks() {
 
 function setCameraEnabled(enabled) {
     cameraEnabled = enabled;
+    cameraSessionId++;
     cameraToggleBtn.textContent = enabled ? 'Camera: On' : 'Camera: Off';
     cameraToggleBtn.classList.toggle('active', !enabled);
     videoElement.classList.toggle('hidden', !enabled);
     if (webcamOverlay) webcamOverlay.classList.toggle('hidden', !enabled);
 
     if (!enabled) {
+        // Preserve current zoom position cleanly when disabling camera during a pinch zoom
+        if (gestureZoomActive) {
+            const { baseZ } = getZoomRange(PLANET_VIEWS[currentViewIndex]);
+            userZoomOffset = camera.position.z - baseZ;
+            gestureZoomActive = false;
+        }
+        expansionFactor = 0;
+        smoothedExpansion = 0;
+        isSendingFrame = false;
         resetHandTrackingState();
         stopWebcamTracks();
-        if (cameraUtils && typeof cameraUtils.stop === 'function') {
-            try { cameraUtils.stop(); } catch (_) { /* ignore */ }
-        }
         hideLoadingOverlay();
         setCameraStatus('');
     } else {
@@ -3144,10 +3113,43 @@ function setCameraEnabled(enabled) {
     }
 }
 
-cameraToggleBtn.addEventListener('click', () => setCameraEnabled(!cameraEnabled));
+cameraToggleBtn.addEventListener('click', () => {
+    setCameraEnabled(!cameraEnabled);
+});
+
+function startHandLoop(mySessionId) {
+    stopCameraLoop();
+    const tick = (ts) => {
+        if (!cameraEnabled || mySessionId !== cameraSessionId) {
+            handLoopRafId = null;
+            return;
+        }
+        handLoopRafId = requestAnimationFrame(tick);
+        if (document.hidden || isSendingFrame || !hands) return;
+        if (videoElement.readyState < 2 || videoElement.videoWidth === 0) return;
+        if (ts - lastHandFrameTime < minHandFrameMs) return;
+        lastHandFrameTime = ts;
+        isSendingFrame = true;
+        frameSessionId = mySessionId;
+        hands.send({ image: videoElement })
+            .catch(() => { /* ignore transient frame errors */ })
+            .finally(() => { isSendingFrame = false; });
+    };
+    handLoopRafId = requestAnimationFrame(tick);
+}
 
 function startHandTracking() {
-    if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        hideLoadingOverlay();
+        cameraEnabled = false;
+        cameraToggleBtn.textContent = 'Camera: Off';
+        cameraToggleBtn.classList.add('active');
+        videoElement.classList.add('hidden');
+        if (webcamOverlay) webcamOverlay.classList.add('hidden');
+        setCameraStatus(isMobile ? 'Camera needs HTTPS on mobile · Touch active' : 'No camera · Mouse active');
+        return;
+    }
+    if (typeof Hands === 'undefined') {
         hideLoadingOverlay();
         videoElement.classList.add('hidden');
         if (webcamOverlay) webcamOverlay.classList.add('hidden');
@@ -3157,20 +3159,26 @@ function startHandTracking() {
         return;
     }
 
+    // Ensure inline silent playback on iOS Safari & Android WebViews
+    videoElement.setAttribute('playsinline', '');
+    videoElement.setAttribute('webkit-playsinline', '');
+    videoElement.muted = true;
+
     if (!handTrackingInitialized) {
         hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
         hands.setOptions({
             maxNumHands: 2,
             modelComplexity: isMobile ? 0 : 1,
-            minDetectionConfidence: isMobile ? 0.68 : 0.72,
-            minTrackingConfidence: isMobile ? 0.60 : 0.65
+            minDetectionConfidence: isMobile ? 0.62 : 0.72,
+            minTrackingConfidence: isMobile ? 0.56 : 0.65
         });
 
         hands.onResults((results) => {
-            if (!cameraEnabled) return;
+            if (!cameraEnabled || frameSessionId !== cameraSessionId) return;
             hideLoadingOverlay();
             setCameraStatus('');
 
+            const now = Date.now();
             const rawL = results.multiHandLandmarks || [];
             const rawH = results.multiHandedness || [];
             const landmarksList = [];
@@ -3186,11 +3194,18 @@ function startHandTracking() {
             }
 
             if (landmarksList.length === 0) {
-                resetHandTrackingState();
+                clearWebcamOverlay();
+                lastHandPos = null;
+                smoothedHandPos = null;
+                pinchMoveFrames = 0;
+                // Keep thumbs-up & pinch state across brief 1-2 frame drops (e.g., during heavy Helix GPU load)
+                if (now - handLastSeenTime >= HAND_LOST_GRACE_MS) {
+                    resetHandTrackingState();
+                }
                 return;
             }
+            handLastSeenTime = now;
 
-            const now = Date.now();
             let detectedThumbsDir = 0;
             let thumbsIdx = -1;
             for (let h = 0; h < landmarksList.length; h++) {
@@ -3207,6 +3222,10 @@ function startHandTracking() {
                 thumbsUpLastSeenTime = now;
                 lastHandPos = null;
                 smoothedHandPos = null;
+                prevNormPinch = null;
+                smoothedNormPinch = null;
+                pinchMoveFrames = 0;
+                pinchActive = false;
                 handVelocity.x = 0;
                 handVelocity.y = 0;
                 if (thumbsUpArmed) {
@@ -3244,7 +3263,15 @@ function startHandTracking() {
             if (activeHandLabel !== null) {
                 const matchIdx = handednessList.findIndex((h) => h.label === activeHandLabel);
                 if (matchIdx >= 0 && matchIdx < landmarksList.length) controlIdx = matchIdx;
-                else { lastHandPos = null; smoothedHandPos = null; activeHandLabel = handednessList[0].label; }
+                else {
+                    lastHandPos = null;
+                    smoothedHandPos = null;
+                    prevNormPinch = null;
+                    smoothedNormPinch = null;
+                    pinchMoveFrames = 0;
+                    pinchActive = false;
+                    activeHandLabel = handednessList[0].label;
+                }
             } else {
                 activeHandLabel = handednessList[0].label;
             }
@@ -3252,19 +3279,46 @@ function startHandTracking() {
             const lm = landmarksList[controlIdx];
             const { palmSize, center } = getPalmMetrics(lm);
 
-            // Pinch zoom (moves camera ONLY; pauses rotation only while thumb/index gap actively changes)
+            // Pinch zoom with pre-smoothed normPinch + hysteresis: silky, zero jitter, instant response
             const pinchDist = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y);
-            const normPinch = pinchDist / palmSize;
+            const rawNormPinch = pinchDist / palmSize;
+            if (smoothedNormPinch === null) smoothedNormPinch = rawNormPinch;
+            else {
+                const pSpeed = Math.abs(rawNormPinch - smoothedNormPinch);
+                const pAlpha = pSpeed > 0.08 ? 0.62 : 0.28;
+                smoothedNormPinch += (rawNormPinch - smoothedNormPinch) * pAlpha;
+            }
+            const normPinch = smoothedNormPinch;
             const pinchDelta = prevNormPinch === null ? 0 : Math.abs(normPinch - prevNormPinch);
             prevNormPinch = normPinch;
-            const isActivelyPinching = pinchDelta > 0.05;
-            const rawExp = Math.max(0, Math.min(2.2, (normPinch - 0.35) * 1.9));
-            smoothedExpansion += (rawExp - smoothedExpansion) * 0.42;
-            expansionFactor = smoothedExpansion;
 
-            if (isActivelyPinching) {
+            if (pinchDelta > PINCH_ENTER_DELTA) {
+                pinchMoveFrames++;
+                pinchLastMoveTime = now;
+            } else if (now - pinchLastMoveTime > PINCH_HOLD_MS) {
+                pinchMoveFrames = 0;
+                pinchActive = false;
+            }
+
+            if (!pinchActive && (pinchMoveFrames >= PINCH_ENTER_FRAMES || pinchDelta > 0.085)) {
+                pinchActive = true;
+                pinchLastMoveTime = now;
+                // Seed smoothedExpansion from the current camera zoom so starting a pinch never jumps
+                const { minZ, maxGestureZ } = getZoomRange(PLANET_VIEWS[currentViewIndex]);
+                const clampedZ = Math.max(minZ, Math.min(maxGestureZ, camera.position.z));
+                const zoomNorm = Math.log(maxGestureZ / clampedZ) / Math.log(maxGestureZ / minZ);
+                smoothedExpansion = Math.max(0, Math.min(2.2, zoomNorm * 2.2));
+            }
+
+            if (pinchActive) {
+                const rawExp = Math.max(0, Math.min(2.2, (normPinch - 0.35) * 1.9));
+                const zAlpha = pinchDelta > 0.06 ? 0.56 : 0.34;
+                smoothedExpansion += (rawExp - smoothedExpansion) * zAlpha;
+                expansionFactor = smoothedExpansion;
+                touchExpansion = 0;
                 gestureZoomActive = true;
                 cameraGlideActive = false;
+                cancelSolarEntryGlide();
                 userZoomOffset = 0;
                 lastHandPos = { x: center.x, y: center.y };
                 smoothedHandPos = { x: center.x, y: center.y };
@@ -3273,58 +3327,113 @@ function startHandTracking() {
                 return;
             }
 
+            // One-Euro–style adaptive velocity smoothing:
+            // rock-steady zero-tremor when moving slowly, instant 1:1 tracking on fast swipes.
             if (smoothedHandPos === null) smoothedHandPos = { x: center.x, y: center.y };
             else {
-                smoothedHandPos.x += (center.x - smoothedHandPos.x) * handEmaAlpha;
-                smoothedHandPos.y += (center.y - smoothedHandPos.y) * handEmaAlpha;
+                const moveSpeed = Math.hypot(center.x - smoothedHandPos.x, center.y - smoothedHandPos.y);
+                const t = Math.max(0, Math.min(1, (moveSpeed - 0.010) / 0.045));
+                const adaptiveAlpha = 0.22 + (0.78 - 0.22) * t;
+                smoothedHandPos.x += (center.x - smoothedHandPos.x) * adaptiveAlpha;
+                smoothedHandPos.y += (center.y - smoothedHandPos.y) * adaptiveAlpha;
             }
 
             if (lastHandPos !== null) {
                 const rawDx = smoothedHandPos.y - lastHandPos.y;
                 const rawDy = -(smoothedHandPos.x - lastHandPos.x);
                 if (Math.hypot(rawDx, rawDy) <= handMaxDelta) {
-                    if (Math.abs(rawDx) > handDeadZone) {
-                        const d = rawDx * handSensitivity;
+                    // Distance-independent sensitivity normalized to a comfortable palm size (0.15)
+                    const distScale = Math.max(0.75, Math.min(1.55, 0.15 / Math.max(0.08, palmSize)));
+                    const effSens = handSensitivity * distScale;
+
+                    // Soft dead-zone subtraction: movement begins seamlessly at 0.000 (zero notch/pop!)
+                    const ax = Math.abs(rawDx);
+                    const ay = Math.abs(rawDy);
+                    if (ax > handDeadZone || ay > handDeadZone) {
+                        cancelSolarEntryGlide();
+                    }
+                    if (ax > handDeadZone) {
+                        const rawStep = Math.sign(rawDx) * (ax - handDeadZone) * effSens;
+                        const d = Math.sign(rawStep) * Math.min(Math.abs(rawStep), handMaxStep);
                         handRotation.x += d;
-                        const vx = handVelocity.x * 0.5 + d * 0.5;
+                        const vx = handVelocity.x * 0.45 + d * 0.55;
                         handVelocity.x = Math.sign(vx) * Math.min(Math.abs(vx), handMaxVelocity);
-                    } else handVelocity.x *= 0.78;
-                    if (Math.abs(rawDy) > handDeadZone) {
-                        const d = rawDy * handSensitivity;
+                    } else handVelocity.x *= 0.72;
+                    if (ay > handDeadZone) {
+                        const rawStep = Math.sign(rawDy) * (ay - handDeadZone) * effSens;
+                        const d = Math.sign(rawStep) * Math.min(Math.abs(rawStep), handMaxStep);
                         handRotation.y += d;
-                        const vy = handVelocity.y * 0.5 + d * 0.5;
+                        const vy = handVelocity.y * 0.45 + d * 0.55;
                         handVelocity.y = Math.sign(vy) * Math.min(Math.abs(vy), handMaxVelocity);
-                    } else handVelocity.y *= 0.78;
+                    } else handVelocity.y *= 0.72;
                 }
             }
             lastHandPos = { x: smoothedHandPos.x, y: smoothedHandPos.y };
         });
 
-        cameraUtils = new Camera(videoElement, {
-            onFrame: async () => { if (cameraEnabled && hands) await hands.send({ image: videoElement }); },
-            width: isMobile ? 320 : 640,
-            height: isMobile ? 240 : 480,
-            facingMode: 'user'
-        });
         handTrackingInitialized = true;
     }
 
-    const p = cameraUtils.start();
-    if (p && typeof p.catch === 'function') {
-        p.catch(() => {
-            cameraEnabled = false;
-            cameraToggleBtn.textContent = 'Camera: Off';
-            cameraToggleBtn.classList.add('active');
-            videoElement.classList.add('hidden');
-            if (webcamOverlay) webcamOverlay.classList.add('hidden');
-            hideLoadingOverlay();
-            setCameraStatus('No camera · Mouse / touch active');
-        });
-    }
+    // Cleanly start a fresh native getUserMedia stream tied to this cameraSessionId
+    stopWebcamTracks();
+    isSendingFrame = false;
+    lastHandFrameTime = 0;
+
+    const mySessionId = cameraSessionId;
+    const isPortraitMobile = isMobile && window.innerHeight > window.innerWidth;
+    const camWidth = isMobile ? (isPortraitMobile ? 360 : 480) : 640;
+    const camHeight = isMobile ? (isPortraitMobile ? 480 : 360) : 480;
+
+    navigator.mediaDevices.getUserMedia({
+        video: {
+            facingMode: 'user',
+            width: { ideal: camWidth },
+            height: { ideal: camHeight }
+        },
+        audio: false
+    }).then((stream) => {
+        // If user toggled Camera Off or toggled again while permission was pending, discard cleanly
+        if (!cameraEnabled || mySessionId !== cameraSessionId) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+        }
+        videoElement.srcObject = stream;
+        const playPromise = videoElement.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+            playPromise.then(() => {
+                if (cameraEnabled && mySessionId === cameraSessionId) startHandLoop(mySessionId);
+            }).catch(() => {
+                if (cameraEnabled && mySessionId === cameraSessionId) startHandLoop(mySessionId);
+            });
+        } else {
+            startHandLoop(mySessionId);
+        }
+    }).catch(() => {
+        if (mySessionId !== cameraSessionId) return;
+        cameraEnabled = false;
+        cameraToggleBtn.textContent = 'Camera: Off';
+        cameraToggleBtn.classList.add('active');
+        videoElement.classList.add('hidden');
+        if (webcamOverlay) webcamOverlay.classList.add('hidden');
+        hideLoadingOverlay();
+        setCameraStatus('No camera · Mouse / touch active');
+    });
 }
 
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        resetHandTrackingState();
+        isSendingFrame = false;
+    } else if (cameraEnabled && videoElement.srcObject && handLoopRafId === null) {
+        startHandLoop(cameraSessionId);
+    }
+});
+
 switchView(SOLAR_VIEW_IDX);
-startHandTracking();
+// Start camera enabled automatically right after the first rendered frame so WebGL loads at 60fps
+setTimeout(() => {
+    if (cameraEnabled) startHandTracking();
+}, 250);
 setTimeout(() => {
     if (!loadingEl.classList.contains('hidden')) {
         hideLoadingOverlay();
@@ -3348,11 +3457,15 @@ function animate() {
 
     sharedShaderUniforms.uTime.value = time;
 
+    // Frame-rate independent inertial coasting (feels identical at 30 / 60 / 120 / 144 Hz)
     if (lastHandPos === null && !isMouseDragging) {
-        handRotation.x += handVelocity.x;
-        handRotation.y += handVelocity.y;
-        handVelocity.x *= 0.92;
-        handVelocity.y *= 0.92;
+        handRotation.x += handVelocity.x * dtScale;
+        handRotation.y += handVelocity.y * dtScale;
+        const drag = Math.pow(0.90, dtScale);
+        handVelocity.x *= drag;
+        handVelocity.y *= drag;
+        if (Math.abs(handVelocity.x) < 0.0001) handVelocity.x = 0;
+        if (Math.abs(handVelocity.y) < 0.0001) handVelocity.y = 0;
     }
 
     const activeExpansion = Math.max(expansionFactor, touchExpansion);
@@ -3471,8 +3584,9 @@ function animate() {
         if (solarEntryGlide >= 1) {
             const baseTiltX = DEFAULT_SOLAR_TILT_X + (GALAXY_DEFAULT_TILT_X - DEFAULT_SOLAR_TILT_X) * galaxyBlend;
             if (!isFocusActive && !helixEnabled) ambientSpinY += dt * (galaxyBlend > 0.4 ? 0.008 : 0.025);
-            systemRoot.rotation.x += ((handRotation.x + baseTiltX) - systemRoot.rotation.x) * 0.18;
-            systemRoot.rotation.y += ((handRotation.y + ambientSpinY) - systemRoot.rotation.y) * 0.18;
+            const rotFollow = (lastHandPos !== null || isMouseDragging) ? 0.24 : 0.18;
+            systemRoot.rotation.x += ((handRotation.x + baseTiltX) - systemRoot.rotation.x) * rotFollow;
+            systemRoot.rotation.y += ((handRotation.y + ambientSpinY) - systemRoot.rotation.y) * rotFollow;
         }
 
         // Single eased timeline for BOTH pivot glide & camera Z — silky straight-line centering

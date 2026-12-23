@@ -45,6 +45,10 @@ canvas {
     gap: 16px;
 }
 
+#top-bar > div:first-child {
+    min-width: 0;
+}
+
 #planet-name {
     font-size: 44px;
     font-weight: 700;
@@ -79,9 +83,12 @@ canvas {
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 999px;
     padding: 7px 14px;
+    white-space: nowrap;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
-    transition: background 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 
 .hud-btn:hover {
@@ -155,6 +162,7 @@ canvas {
     transform: scaleX(-1);
     object-fit: cover;
     z-index: 12;
+    pointer-events: none;
     background: #05070e;
 }
 
@@ -219,8 +227,12 @@ canvas {
         padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
     }
 
+    #top-bar {
+        gap: 8px;
+    }
+
     #planet-name {
-        font-size: 28px;
+        font-size: 26px;
     }
 
     #view-subtitle {
@@ -230,11 +242,22 @@ canvas {
     #top-controls {
         flex-wrap: wrap;
         justify-content: flex-end;
+        gap: 6px;
+    }
+
+    /* Disable live backdrop-filter blur on mobile so toggles over WebGL + video are instant 60fps */
+    .glass,
+    .hud-btn,
+    #loading {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        background: rgba(12, 16, 28, 0.86);
     }
 
     .hud-btn {
         font-size: 12px;
-        padding: 6px 11px;
+        padding: 7px 12px;
+        min-height: 36px;
     }
 
     #webcam,
