@@ -1,1533 +1,1527 @@
 // --- 1. THREE.JS SETUP ---
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x000005); // Deep space background
+scene.background = new THREE.Color(0x000005);
 
-const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 3500);
-// Detect mobile device for better initial view
 const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) || window.innerWidth < 768;
-camera.position.z = isMobile ? 520 : 450; // Zoom out to see wider solar system
+const DEFAULT_SOLAR_CAM_Z = isMobile ? 520 : 450;
+const DEFAULT_SOLAR_TILT_X = -0.55;
+const FOCUS_CAM_DISTANCE = 70;
+const FOCUS_TRANSITION_SPEED = 0.045;
+const FOCUS_ACTIVE_THRESHOLD = 0.01;
+const SATURN_RING_TILT = 26.7 * Math.PI / 180;
+const SATURN_TILT_COS = Math.cos(SATURN_RING_TILT);
+const SATURN_TILT_SIN = Math.sin(SATURN_RING_TILT);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 4000);
+camera.position.z = DEFAULT_SOLAR_CAM_Z;
+
+const maxPixelRatio = isMobile ? 1.5 : 2;
+const renderer = new THREE.WebGLRenderer({ antialias: !isMobile, alpha: true, powerPreference: 'high-performance' });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.toneMapping = THREE.NoToneMapping; // No tone compression — pure vivid colors
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, maxPixelRatio));
+renderer.toneMapping = THREE.NoToneMapping;
 document.body.appendChild(renderer.domElement);
 
-// --- POST-PROCESSING (BLOOM) ---
+// --- POST-PROCESSING (CONSTANT, SUBTLE BLOOM FOR SUN & BRIGHT STARS ONLY) ---
 const renderScene = new THREE.RenderPass(scene, camera);
-const bloomPass = new THREE.UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
-bloomPass.threshold = 0.55;  // Only bright bodies bloom (Sun mainly)
-bloomPass.strength = 0.55;   // Moderate glow — preserves planet shapes and colors
-bloomPass.radius = 0.25;   // Tight glow to avoid washing out detail
-
+const bloomPass = new THREE.UnrealBloomPass(
+    new THREE.Vector2(window.innerWidth, window.innerHeight),
+    0.34, // strength — gentle glow so planets stay crisp and true-colored
+    0.25, // radius
+    0.92  // threshold — planets stay <= 0.88 so only Sun & mega stars bloom
+);
 const composer = new THREE.EffectComposer(renderer);
 composer.addPass(renderScene);
 composer.addPass(bloomPass);
 
+// --- UI ELEMENT REFERENCES ---
+const planetNameEl = document.getElementById('planet-name');
+const viewSubtitleEl = document.getElementById('view-subtitle');
+const loadingEl = document.getElementById('loading');
+const dismissLoadingBtn = document.getElementById('dismiss-loading');
+const gestureIndicatorEl = document.getElementById('gesture-indicator');
+const cameraStatusEl = document.getElementById('camera-status');
+const cameraToggleBtn = document.getElementById('camera-toggle');
+const resetBtn = document.getElementById('reset-btn');
+const helpToggleBtn = document.getElementById('help-toggle');
+const helpPanelEl = document.getElementById('help-panel');
+const planetNavEl = document.getElementById('planet-nav');
+const videoElement = document.getElementById('webcam');
+const webcamOverlay = document.getElementById('webcam-overlay');
+const overlayCtx = webcamOverlay ? webcamOverlay.getContext('2d') : null;
+
+let gestureTimer = null;
+function showGestureIndicator(label, durationMs = 1100) {
+    gestureIndicatorEl.textContent = label;
+    gestureIndicatorEl.classList.add('visible');
+    clearTimeout(gestureTimer);
+    gestureTimer = setTimeout(() => {
+        gestureIndicatorEl.classList.remove('visible');
+    }, durationMs);
+}
+
+function hideLoadingOverlay() {
+    loadingEl.classList.add('hidden');
+}
+
+function setCameraStatus(text) {
+    if (!text) {
+        cameraStatusEl.textContent = '';
+        cameraStatusEl.classList.remove('visible');
+        return;
+    }
+    cameraStatusEl.textContent = text;
+    cameraStatusEl.classList.add('visible');
+}
+
+function computeProjScale() {
+    const pr = Math.min(window.devicePixelRatio, maxPixelRatio);
+    const fovRad = THREE.MathUtils.degToRad(camera.fov);
+    return (window.innerHeight * pr) / (2.0 * Math.tan(fovRad * 0.5));
+}
+
+// --- 2. DUAL-LAYER PARTICLE SYSTEM ---
+// Desktop: 130,000 particles · Mobile: 85,000 particles (full planet/moon detail, lighter belts/stars)
+// Layer A: bodyPoints (NormalBlending + Z-buffer)
+//   Planets, Sun, Saturn's rings, and moons.
+//   True non-washed-out colors, front hemisphere cleanly occludes back hemisphere,
+//   constant world-space particle sizes — NEVER changes while zooming or not zooming.
+// Layer B: glowPoints (AdditiveBlending)
+//   Belts, wandering stars, and spectral-color-preserving twinkling starfield.
+const PARTICLE_COUNT = isMobile ? 85000 : 130000;
+const BODY_CAPACITY = 115000;
+const GLOW_CAPACITY = 80000;
+
+const sharedUniforms = {
+    uTime: { value: 0 },
+    uPixelRatio: { value: Math.min(window.devicePixelRatio, maxPixelRatio) },
+    uProjScale: { value: computeProjScale() }
+};
+
+// --- Layer A: Celestial Body Particles (Accurate Colors & Spherical Shape) ---
+const bodyGeometry = new THREE.BufferGeometry();
+const bodyPositions = new Float32Array(BODY_CAPACITY * 3);
+const bodyColors = new Float32Array(BODY_CAPACITY * 3);
+const bodyLocalOffsets = new Float32Array(BODY_CAPACITY * 3);
+const bodyLocalNormals = new Float32Array(BODY_CAPACITY * 3);
+const bodyNormals = new Float32Array(BODY_CAPACITY * 3);
+const bodySizes = new Float32Array(BODY_CAPACITY);
+const bodyBaseAngles = new Float32Array(BODY_CAPACITY);
+const bodyBaseRadii = new Float32Array(BODY_CAPACITY);
+const bodyIds = new Int8Array(BODY_CAPACITY);
+bodyIds.fill(-1);
+
+bodyGeometry.setAttribute('position', new THREE.BufferAttribute(bodyPositions, 3));
+bodyGeometry.setAttribute('color', new THREE.BufferAttribute(bodyColors, 3));
+bodyGeometry.setAttribute('aNormal', new THREE.BufferAttribute(bodyNormals, 3));
+bodyGeometry.setAttribute('size', new THREE.BufferAttribute(bodySizes, 1));
+
+const bodyMaterial = new THREE.ShaderMaterial({
+    uniforms: sharedUniforms,
+    vertexShader: `
+        attribute float size;
+        attribute vec3 aNormal;
+
+        uniform float uPixelRatio;
+        uniform float uProjScale;
+
+        varying vec3 vColor;
+        varying float vShade;
+
+        void main() {
+            vColor = color;
+
+            // Gentle view-space limb darkening for accurate 3D spherical shape.
+            // Particles with zero normal (Sun & Saturn's rings) stay evenly lit.
+            if (dot(aNormal, aNormal) > 0.01) {
+                vec3 nView = normalize(normalMatrix * aNormal);
+                float facing = max(nView.z, 0.0);
+                vShade = 0.56 + 0.44 * sqrt(facing);
+            } else {
+                vShade = 1.0;
+            }
+
+            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+            float dist = max(1.0, -mvPosition.z);
+            // World-space diameter projection — particle proportions relative to the
+            // planet stay constant at every zoom level (no blobbing, no gaps).
+            gl_PointSize = clamp(size * uProjScale / dist, 1.35 * uPixelRatio, 40.0 * uPixelRatio);
+            gl_Position = projectionMatrix * mvPosition;
+        }
+    `,
+    fragmentShader: `
+        varying vec3 vColor;
+        varying float vShade;
+
+        void main() {
+            vec2 uv = gl_PointCoord - vec2(0.5);
+            float r = length(uv) * 2.0;
+            // Clean circular disc so Z-buffer occlusion gives crisp true-colored spheres
+            if (r > 0.86) discard;
+            float edge = 1.0 - smoothstep(0.62, 0.86, r);
+            if (edge < 0.35) discard;
+            gl_FragColor = vec4(vColor * vShade, 1.0);
+        }
+    `,
+    vertexColors: true,
+    transparent: false,
+    depthTest: true,
+    depthWrite: true,
+    blending: THREE.NormalBlending
+});
+
+// --- Layer B: Stars, Wandering Stars & Belts (Additive Glow) ---
+const glowGeometry = new THREE.BufferGeometry();
+const glowPositions = new Float32Array(GLOW_CAPACITY * 3);
+const glowColors = new Float32Array(GLOW_CAPACITY * 3);
+const glowLocalOffsets = new Float32Array(GLOW_CAPACITY * 3);
+const glowSizes = new Float32Array(GLOW_CAPACITY);
+const glowKinds = new Float32Array(GLOW_CAPACITY); // 0=static, 1=twinkle star, 2=wandering star
+const glowPhases = new Float32Array(GLOW_CAPACITY);
+const glowBaseAngles = new Float32Array(GLOW_CAPACITY);
+const glowBaseRadii = new Float32Array(GLOW_CAPACITY);
+const glowIds = new Int8Array(GLOW_CAPACITY);
+glowIds.fill(-1);
+
+glowGeometry.setAttribute('position', new THREE.BufferAttribute(glowPositions, 3));
+glowGeometry.setAttribute('color', new THREE.BufferAttribute(glowColors, 3));
+glowGeometry.setAttribute('size', new THREE.BufferAttribute(glowSizes, 1));
+glowGeometry.setAttribute('aKind', new THREE.BufferAttribute(glowKinds, 1));
+glowGeometry.setAttribute('aPhase', new THREE.BufferAttribute(glowPhases, 1));
+
+const glowMaterial = new THREE.ShaderMaterial({
+    uniforms: sharedUniforms,
+    vertexShader: `
+        attribute float size;
+        attribute float aKind;
+        attribute float aPhase;
+
+        uniform float uTime;
+        uniform float uPixelRatio;
+        uniform float uProjScale;
+
+        varying vec3 vColor;
+
+        void main() {
+            float bright = 1.0;
+            if (aKind > 0.5 && aKind < 1.5) {
+                float s1 = 1.8 + mod(aPhase, 7.0) * 0.42;
+                float s2 = 2.7 + mod(aPhase, 5.0) * 0.58;
+                bright = 0.72 + sin(uTime * s1 + aPhase) * 0.18 + sin(uTime * s2 + aPhase * 0.7) * 0.10;
+            } else if (aKind > 1.5) {
+                bright = 0.8 + sin(uTime * 3.0 + aPhase) * 0.2;
+            }
+            vColor = color * bright;
+
+            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+            float dist = max(1.0, -mvPosition.z);
+            gl_PointSize = clamp(size * uProjScale / dist, 1.15 * uPixelRatio, 24.0 * uPixelRatio);
+            gl_Position = projectionMatrix * mvPosition;
+        }
+    `,
+    fragmentShader: `
+        varying vec3 vColor;
+
+        void main() {
+            vec2 uv = gl_PointCoord - vec2(0.5);
+            float r = length(uv) * 2.0;
+            if (r > 1.0) discard;
+            float core = exp(-r * r * 12.0) * 0.65;
+            float halo = exp(-r * r * 3.5) * 0.42;
+            float edge = 1.0 - smoothstep(0.75, 1.0, r);
+            float alpha = clamp((core + halo) * edge, 0.0, 1.0) * 0.92;
+            gl_FragColor = vec4(vColor, alpha);
+        }
+    `,
+    vertexColors: true,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending
+});
+
+// Unified container group so orbits, planets, moons, and stars rotate together
+const particleSystem = new THREE.Group();
+const bodyPoints = new THREE.Points(bodyGeometry, bodyMaterial);
+const glowPoints = new THREE.Points(glowGeometry, glowMaterial);
+particleSystem.add(glowPoints);
+particleSystem.add(bodyPoints);
+scene.add(particleSystem);
+
+const orbitLinesGroup = new THREE.Group();
+particleSystem.add(orbitLinesGroup);
+
+const moonOrbitLinesGroup = new THREE.Group();
+particleSystem.add(moonOrbitLinesGroup);
+
+let activeBodyCount = 0;
+let activeGlowCount = 0;
+
 window.addEventListener('resize', () => {
+    const pixelRatio = Math.min(window.devicePixelRatio, maxPixelRatio);
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(pixelRatio);
     composer.setSize(window.innerWidth, window.innerHeight);
+    sharedUniforms.uPixelRatio.value = pixelRatio;
+    sharedUniforms.uProjScale.value = computeProjScale();
 });
 
-// --- PARTICLE TEXTURE GENERATOR ---
-function createParticleTexture() {
-    const canvas = document.createElement('canvas');
-    canvas.width = 128;
-    canvas.height = 128;
-    const context = canvas.getContext('2d');
-    const gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64);
-    gradient.addColorStop(0, 'rgba(255,255,255,1)');
-    gradient.addColorStop(0.08, 'rgba(255,255,255,0.85)');
-    gradient.addColorStop(0.2, 'rgba(255,255,255,0.45)');
-    gradient.addColorStop(0.35, 'rgba(255,255,255,0.18)');
-    gradient.addColorStop(0.55, 'rgba(255,255,255,0.04)');
-    gradient.addColorStop(1, 'rgba(0,0,0,0)');
-    context.fillStyle = gradient;
-    context.fillRect(0, 0, 128, 128);
-    // Pure round glow — no directional spikes so planets stay perfectly spherical
-    return new THREE.CanvasTexture(canvas);
-}
-
-// --- 2. PARTICLE SYSTEM SETUP ---
-const PARTICLE_COUNT = 130000;
-const geometry = new THREE.BufferGeometry();
-const positions = new Float32Array(PARTICLE_COUNT * 3);
-const colors = new Float32Array(PARTICLE_COUNT * 3);
-const basePositions = new Float32Array(PARTICLE_COUNT * 3);
-const localOffsets = new Float32Array(PARTICLE_COUNT * 3);
-const particleBodyId = new Int8Array(PARTICLE_COUNT);
-
-const baseColors = new Float32Array(PARTICLE_COUNT * 3); // stores original colors for zoom brightness
-for (let i = 0; i < PARTICLE_COUNT * 3; i++) {
-    positions[i] = (Math.random() - 0.5) * 500;
-    colors[i] = 1;
-}
-particleBodyId.fill(-1);
-
-geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-
-const sizes = new Float32Array(PARTICLE_COUNT);
-sizes.fill(1.0); // Slightly larger for better coverage
-geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
-
-const material = new THREE.PointsMaterial({
-    size: 1.8, // Good base size for planet visibility
-    vertexColors: true,
-    transparent: true,
-    opacity: 0.92, // Mostly opaque for vivid bright colors
-    blending: THREE.AdditiveBlending,
-    map: createParticleTexture(),
-    depthWrite: false
-});
-
-const particleSystem = new THREE.Points(geometry, material);
-scene.add(particleSystem);
-
-// --- 3. SOLAR SYSTEM BODY DATA (for orbital view) ---
-// Real planet colors based on actual astronomical observations
+// --- 3. SOLAR SYSTEM BODY DATA (TRUE ASTRONOMICAL COLORS) ---
 const BODIES = [
-    { name: "Sun", orbitR: 0, r: 14, speed: 0, inc: 0, clrs: [0xffd700, 0xffa500, 0xffcc00, 0xffe135] },
-    { name: "Mercury", orbitR: 36, r: 2.5, speed: 0.48, inc: 0.122, clrs: [0x8c7853, 0x9c8a6a, 0x7a6a4d, 0xa39787] },
-    { name: "Venus", orbitR: 60, r: 3.6, speed: 0.35, inc: 0.059, clrs: [0xe8d5b7, 0xffc649, 0xe4c998, 0xd4b896] },
-    { name: "Earth", orbitR: 86, r: 4.2, speed: 0.30, inc: 0, clrs: [0x1e4d8b, 0x2e5f99, 0x4a7c3d, 0x6b93d6] },
-    { name: "Mars", orbitR: 115, r: 3.1, speed: 0.24, inc: 0.032, clrs: [0xcd5c5c, 0xa0522d, 0xb87333, 0xc47451] },
-    { name: "Jupiter", orbitR: 190, r: 10.5, speed: 0.13, inc: 0.023, clrs: [0xc88b3a, 0xd4a574, 0xb77731, 0xe0c097] },
-    { name: "Saturn", orbitR: 255, r: 8.5, speed: 0.10, inc: 0.044, clrs: [0xf4e7c3, 0xe6d7b3, 0xfad89d, 0xd5c4a1], hasRings: true, ringClrs: [0xf0e5c9, 0xd9c7a5, 0xc4b28b] },
-    { name: "Uranus", orbitR: 325, r: 5.6, speed: 0.07, inc: 0.014, clrs: [0x4fd0e7, 0x68d4e6, 0x5acbe6, 0x7dd6e8] },
-    { name: "Neptune", orbitR: 395, r: 5.4, speed: 0.05, inc: 0.032, clrs: [0x4169e1, 0x4f86f7, 0x5a7fcb, 0x4682b4] }
+    { name: 'Sun', orbitR: 0, r: 14, speed: 0, inc: 0, accent: '#ffaa44', clrs: [0xffcc33, 0xffaa00, 0xff8800, 0xffe066] },
+    { name: 'Mercury', orbitR: 36, r: 2.5, speed: 0.48, inc: 0.122, accent: '#c4b59f', clrs: [0x918a82, 0x7b756e, 0xa8a199, 0x67615a] },
+    { name: 'Venus', orbitR: 60, r: 3.6, speed: 0.35, inc: 0.059, accent: '#f0cf86', clrs: [0xe3c382, 0xd4aa63, 0xebd3a2, 0xc49a52] },
+    { name: 'Earth', orbitR: 86, r: 4.2, speed: 0.30, inc: 0, accent: '#5aa9ff', clrs: [0x154d96, 0x1e60b0, 0x2e7d3b, 0x6b9ad6] },
+    { name: 'Mars', orbitR: 115, r: 3.1, speed: 0.24, inc: 0.032, accent: '#ef7156', clrs: [0xc45131, 0xa44026, 0xd46a45, 0x873522] },
+    { name: 'Jupiter', orbitR: 190, r: 10.5, speed: 0.13, inc: 0.023, accent: '#e3b278', clrs: [0xd4b996, 0xbd8452, 0x9c6139, 0xe0ccb0] },
+    { name: 'Saturn', orbitR: 255, r: 8.5, speed: 0.10, inc: 0.044, accent: '#f2dfad', clrs: [0xd8c390, 0xc7af78, 0xe2d0a3, 0xb89f68], hasRings: true, ringClrs: [0xdcc9a2, 0xc4ae82, 0x9f8b67] },
+    { name: 'Uranus', orbitR: 325, r: 5.6, speed: 0.07, inc: 0.014, accent: '#62e0f5', clrs: [0x5cc4d6, 0x72d1e0, 0x4db5c9, 0x80dae6] },
+    { name: 'Neptune', orbitR: 395, r: 5.4, speed: 0.05, inc: 0.032, accent: '#6590ff', clrs: [0x2e5cd1, 0x3b6ee0, 0x244ab5, 0x4c7ee8] }
 ];
 
-// Particle budgets per body in solar system view - INCREASED for better planet shapes
-const BODY_BUDGETS = [12000, 2500, 2800, 3500, 2200, 8500, 8000, 4500, 4000]; // High detail planets
-// Per-planet color intensity — boosted for vivid, bright planet rendering
-// Sun much brighter than all planets; planets vivid with identifiable colors at default zoom
-const BODY_INTENSITY = [2.8, 1.9, 1.9, 2.0, 1.9, 1.9, 1.8, 1.9, 2.0];
-// Per-planet max sphere growth limit — prevents overlap with neighbors
-// Safe caps: visual radius (r*outL) stays under 40% of gap to nearest orbit/belt
-// Merc(gap24), Venus(gap26), Earth(gap26), Mars(gap25 to belt), Jupiter(gap20 from belt), Saturn(gap65), Uranus(gap70), Neptune(gap35 to Kuiper)
-const BODY_MAX_OUTL = [1.55, 2.5, 1.8, 1.6, 1.6, 1.3, 1.8, 2.5, 2.0];
-// Track current growth factor per body (used to scale moon orbits)
-const bodyCurrentOutL = new Float32Array(9).fill(1.0);
-// Sun, Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune
-const MOON_BUDGET = 400;            // Earth's Moon
-const PHOBOS_BUDGET = 200;          // Mars' moon Phobos
-const DEIMOS_BUDGET = 150;          // Mars' moon Deimos (smaller)
-const IO_BUDGET = 350;              // Jupiter's moon Io
-const EUROPA_BUDGET = 320;          // Jupiter's moon Europa
-const GANYMEDE_BUDGET = 450;        // Jupiter's moon Ganymede (largest)
-const CALLISTO_BUDGET = 380;        // Jupiter's moon Callisto
-const TITAN_BUDGET = 500;           // Saturn's moon Titan (largest)
-const ENCELADUS_BUDGET = 280;       // Saturn's moon Enceladus (water plumes)
-const RHEA_BUDGET = 320;            // Saturn's moon Rhea
-const IAPETUS_BUDGET = 300;         // Saturn's moon Iapetus
-const DIONE_BUDGET = 270;           // Saturn's moon Dione
-const TETHYS_BUDGET = 260;          // Saturn's moon Tethys
-const MIMAS_BUDGET = 220;           // Saturn's moon Mimas
-const MIRANDA_BUDGET = 240;         // Uranus's moon Miranda (smallest major moon)
-const ARIEL_BUDGET = 340;           // Uranus's moon Ariel
-const UMBRIEL_BUDGET = 340;         // Uranus's moon Umbriel (dark surface)
-const TITANIA_BUDGET = 450;         // Uranus's moon Titania (largest)
-const OBERON_BUDGET = 420;          // Uranus's moon Oberon
-const TRITON_BUDGET = 500;          // Neptune's moon Triton (largest, retrograde)
-const PROTEUS_BUDGET = 350;         // Neptune's moon Proteus (second largest)
-const NEREID_BUDGET = 200;          // Neptune's moon Nereid (eccentric orbit)
-const LARISSA_BUDGET = 240;         // Neptune's moon Larissa
-const DESPINA_BUDGET = 220;         // Neptune's moon Despina
-const GALATEA_BUDGET = 210;         // Neptune's moon Galatea
-const THALASSA_BUDGET = 200;        // Neptune's moon Thalassa
-const NAIAD_BUDGET = 190;           // Neptune's moon Naiad (innermost)
-const HIPPOCAMP_BUDGET = 150;       // Neptune's moon Hippocamp (tiny)
-const HALIMEDE_BUDGET = 160;        // Neptune's moon Halimede (irregular)
-const SAO_BUDGET = 160;             // Neptune's moon Sao (irregular)
-const LAOMEDEIA_BUDGET = 150;       // Neptune's moon Laomedeia (irregular)
-const PSAMATHE_BUDGET = 150;        // Neptune's moon Psamathe (irregular)
-const NESO_BUDGET = 150;            // Neptune's moon Neso (outermost)
-const ASTEROID_BUDGET = 14000;      // Main belt (Mars–Jupiter)
-const KUIPER_BUDGET = 10000;         // Kuiper belt (beyond Neptune)
-const SCATTERED_BUDGET = 2500;      // Rogue/scattered asteroids throughout space
-const ORBIT_LINE_BUDGET = 3000;
-const STAR_BUDGET = 35000; // massive star field for realistic look
+const BODY_BUDGETS = [12000, 2500, 2800, 3500, 2200, 8500, 8000, 4500, 4000];
+const bodyPosX = new Float32Array(BODIES.length);
+const bodyPosY = new Float32Array(BODIES.length);
+const bodyPosZ = new Float32Array(BODIES.length);
+const bodyCosA = new Float32Array(BODIES.length);
+const bodySinA = new Float32Array(BODIES.length);
 
-let orbitAngles = BODIES.map(() => Math.random() * Math.PI * 2);
-let moonOrbitAngle = Math.random() * Math.PI * 2; // Moon's orbit around Earth
-let phobosOrbitAngle = Math.random() * Math.PI * 2; // Phobos' orbit around Mars
-let deimosOrbitAngle = Math.random() * Math.PI * 2; // Deimos' orbit around Mars
-let ioOrbitAngle = Math.random() * Math.PI * 2; // Io's orbit around Jupiter
-let europaOrbitAngle = Math.random() * Math.PI * 2; // Europa's orbit around Jupiter
-let ganymedeOrbitAngle = Math.random() * Math.PI * 2; // Ganymede's orbit around Jupiter
-let callistoOrbitAngle = Math.random() * Math.PI * 2; // Callisto's orbit around Jupiter
-let titanOrbitAngle = Math.random() * Math.PI * 2; // Titan's orbit around Saturn
-let enceladusOrbitAngle = Math.random() * Math.PI * 2; // Enceladus' orbit around Saturn
-let rheaOrbitAngle = Math.random() * Math.PI * 2; // Rhea's orbit around Saturn
-let iapetusOrbitAngle = Math.random() * Math.PI * 2; // Iapetus' orbit around Saturn
-let dioneOrbitAngle = Math.random() * Math.PI * 2; // Dione's orbit around Saturn
-let tethysOrbitAngle = Math.random() * Math.PI * 2; // Tethys' orbit around Saturn
-let mimasOrbitAngle = Math.random() * Math.PI * 2; // Mimas' orbit around Saturn
-let mirandaOrbitAngle = Math.random() * Math.PI * 2; // Miranda's orbit around Uranus
-let arielOrbitAngle = Math.random() * Math.PI * 2; // Ariel's orbit around Uranus
-let umbrielOrbitAngle = Math.random() * Math.PI * 2; // Umbriel's orbit around Uranus
-let titaniaOrbitAngle = Math.random() * Math.PI * 2; // Titania's orbit around Uranus
-let oberonOrbitAngle = Math.random() * Math.PI * 2; // Oberon's orbit around Uranus
-let tritonOrbitAngle = Math.random() * Math.PI * 2; // Triton's orbit around Neptune
-let proteusOrbitAngle = Math.random() * Math.PI * 2; // Proteus' orbit around Neptune
-let nereidOrbitAngle = Math.random() * Math.PI * 2; // Nereid's orbit around Neptune
-let larissaOrbitAngle = Math.random() * Math.PI * 2; // Larissa's orbit around Neptune
-let despinaOrbitAngle = Math.random() * Math.PI * 2; // Despina's orbit around Neptune
-let galateaOrbitAngle = Math.random() * Math.PI * 2; // Galatea's orbit around Neptune
-let thalassaOrbitAngle = Math.random() * Math.PI * 2; // Thalassa's orbit around Neptune
-let naiadOrbitAngle = Math.random() * Math.PI * 2; // Naiad's orbit around Neptune
-let hippocampOrbitAngle = Math.random() * Math.PI * 2; // Hippocamp's orbit around Neptune
-let halimedeOrbitAngle = Math.random() * Math.PI * 2; // Halimede's orbit around Neptune
-let saoOrbitAngle = Math.random() * Math.PI * 2; // Sao's orbit around Neptune
-let laomedeiaOrbitAngle = Math.random() * Math.PI * 2; // Laomedeia's orbit around Neptune
-let psamatheOrbitAngle = Math.random() * Math.PI * 2; // Psamathe's orbit around Neptune
-let nesoOrbitAngle = Math.random() * Math.PI * 2; // Neso's orbit around Neptune
-let bodyRanges = [];
+const ASTEROID_BUDGET = isMobile ? 7000 : 14000;
+const KUIPER_BUDGET = isMobile ? 5000 : 10000;
+const SCATTERED_BUDGET = isMobile ? 1200 : 2500;
+const WANDERING_STAR_COUNT = 60;
 
-// Maps BODIES array index (0-8) to PLANET_VIEWS index.
-// Moon occupies PLANET_VIEWS[5] (between Earth and Mars), so Mars and beyond are offset.
+// Maps BODIES index (0-8) -> PLANET_VIEWS index (Moon occupies index 5)
 const BODY_TO_PLANET_VIEW = [1, 2, 3, 4, 6, 7, 8, 9, 10];
 
-// --- SOLAR SYSTEM MOONS DATA (data-driven for consistent generation + animation) ---
-// Every moon uses a SINGLE source of truth for orbit radius, ensuring no mismatch.
-// localOffsets stores ONLY sphere-local offset (lx, ly, lz), NOT orbit position.
 const SOLAR_SYSTEM_MOONS = [
-    // Earth (parentIdx 3)
-    {
-        parentIdx: 3, bodyId: -6, orbitR: 10.0, r: 1.2, orbitSpeed: 0.04, spinSpeed: 0.02,
-        budget: MOON_BUDGET, colors: [0xcccccc, 0xbbbbbb, 0xaaaaaa, 0xdddddd], intensity: 1.3
-    },
-    // Mars (parentIdx 4)
-    {
-        parentIdx: 4, bodyId: -7, orbitR: 7.0, r: 0.60, orbitSpeed: 0.08, spinSpeed: 0.05,
-        budget: PHOBOS_BUDGET, colors: [0x8b7355, 0x6b5d4f, 0x7a6a5a, 0x5c4f42], intensity: 1.2
-    },
-    {
-        parentIdx: 4, bodyId: -8, orbitR: 10.0, r: 0.48, orbitSpeed: 0.03, spinSpeed: 0.03,
-        budget: DEIMOS_BUDGET, colors: [0x9a8975, 0xa89580, 0x8d7d6b, 0xb0a090], intensity: 1.2
-    },
-    // Jupiter (parentIdx 5) - planet r=10.5, moons well outside
-    {
-        parentIdx: 5, bodyId: -9, orbitR: 19.5, r: 1.3, orbitSpeed: 0.10, spinSpeed: 0.06,
-        budget: IO_BUDGET, colors: [0xffdd44, 0xffaa22, 0xff8800, 0xffcc33], intensity: 1.4
-    },
-    {
-        parentIdx: 5, bodyId: -10, orbitR: 25.0, r: 1.1, orbitSpeed: 0.06, spinSpeed: 0.04,
-        budget: EUROPA_BUDGET, colors: [0xeeeeff, 0xddeeff, 0xccddff, 0xffffff], intensity: 1.5
-    },
-    {
-        parentIdx: 5, bodyId: -11, orbitR: 32.0, r: 1.55, orbitSpeed: 0.04, spinSpeed: 0.035,
-        budget: GANYMEDE_BUDGET, colors: [0x998877, 0xaa9988, 0x887766, 0xbbaa99], intensity: 1.3
-    },
-    {
-        parentIdx: 5, bodyId: -12, orbitR: 39.0, r: 1.45, orbitSpeed: 0.025, spinSpeed: 0.025,
-        budget: CALLISTO_BUDGET, colors: [0x6b5d50, 0x7a6d5f, 0x5c4f42, 0x8a7d6f], intensity: 1.2
-    },
-    // Saturn (parentIdx 6) - r=8.5, rings extend to ~r*2.55=~21.7, moons clearly outside
-    {
-        parentIdx: 6, bodyId: -19, orbitR: 24.0, r: 0.65, orbitSpeed: 0.12, spinSpeed: 0.05,
-        budget: MIMAS_BUDGET, colors: [0xc0c0c0, 0xb0b0b0, 0xd0d0d0, 0xa8a8a8], intensity: 1.3
-    },
-    {
-        parentIdx: 6, bodyId: -14, orbitR: 27.0, r: 0.75, orbitSpeed: 0.08, spinSpeed: 0.045,
-        budget: ENCELADUS_BUDGET, colors: [0xffffff, 0xf0f8ff, 0xe8f4ff, 0xfcfcfc], intensity: 1.6
-    },
-    {
-        parentIdx: 6, bodyId: -18, orbitR: 30.0, r: 0.82, orbitSpeed: 0.06, spinSpeed: 0.04,
-        budget: TETHYS_BUDGET, colors: [0xfafafa, 0xf0f0f0, 0xffffff, 0xe8e8e8], intensity: 1.5
-    },
-    {
-        parentIdx: 6, bodyId: -17, orbitR: 34.0, r: 0.85, orbitSpeed: 0.05, spinSpeed: 0.04,
-        budget: DIONE_BUDGET, colors: [0xe8e8e8, 0xd8d8d8, 0xf0f0f0, 0xc8c8c8], intensity: 1.45
-    },
-    {
-        parentIdx: 6, bodyId: -15, orbitR: 38.0, r: 1.02, orbitSpeed: 0.035, spinSpeed: 0.035,
-        budget: RHEA_BUDGET, colors: [0xd0d0d0, 0xc8c8c8, 0xe0e0e0, 0xb8b8b8], intensity: 1.4
-    },
-    {
-        parentIdx: 6, bodyId: -13, orbitR: 48.0, r: 1.55, orbitSpeed: 0.025, spinSpeed: 0.03,
-        budget: TITAN_BUDGET, colors: [0xdd8844, 0xcc7733, 0xee9955, 0xbb6622], intensity: 1.3
-    },
-    {
-        parentIdx: 6, bodyId: -16, orbitR: 62.0, r: 0.98, orbitSpeed: 0.015, spinSpeed: 0.02,
-        budget: IAPETUS_BUDGET, colors: [0x3a3a3a, 0x2a2a2a, 0xe8e8e8, 0xd8d8d8], intensity: 1.3
-    },
-    // Uranus (parentIdx 7) - r=5.6, moons well outside
-    {
-        parentIdx: 7, bodyId: -20, orbitR: 12.5, r: 0.68, orbitSpeed: 0.10, spinSpeed: 0.05,
-        budget: MIRANDA_BUDGET, colors: [0x9a8b7a, 0x8a7a6a, 0xa59585, 0x7a6a5a], intensity: 1.25
-    },
-    {
-        parentIdx: 7, bodyId: -21, orbitR: 17.5, r: 1.15, orbitSpeed: 0.07, spinSpeed: 0.04,
-        budget: ARIEL_BUDGET, colors: [0xe8e8e8, 0xf0f0f0, 0xd0d0d0, 0xc8c8c8], intensity: 1.4
-    },
-    {
-        parentIdx: 7, bodyId: -22, orbitR: 22.5, r: 1.15, orbitSpeed: 0.05, spinSpeed: 0.03,
-        budget: UMBRIEL_BUDGET, colors: [0x4a4a4a, 0x555555, 0x3f3f3f, 0x606060], intensity: 1.2
-    },
-    {
-        parentIdx: 7, bodyId: -23, orbitR: 28.0, r: 1.55, orbitSpeed: 0.035, spinSpeed: 0.035,
-        budget: TITANIA_BUDGET, colors: [0xa89888, 0x988878, 0xb8a898, 0x887868], intensity: 1.3
-    },
-    {
-        parentIdx: 7, bodyId: -24, orbitR: 36.5, r: 1.48, orbitSpeed: 0.025, spinSpeed: 0.025,
-        budget: OBERON_BUDGET, colors: [0x786868, 0x685858, 0x887878, 0x584848], intensity: 1.25
-    },
-    // Neptune (parentIdx 8) - r=5.4, moons clearly outside with bright visible colors
-    {
-        parentIdx: 8, bodyId: -32, orbitR: 13.0, r: 0.65, orbitSpeed: 0.22, spinSpeed: 0.11,
-        budget: NAIAD_BUDGET, colors: [0x8a8a8a, 0x949494, 0x808080, 0xa0a0a0], intensity: 1.7
-    },
-    {
-        parentIdx: 8, bodyId: -31, orbitR: 15.5, r: 0.68, orbitSpeed: 0.20, spinSpeed: 0.10,
-        budget: THALASSA_BUDGET, colors: [0x8c8c8c, 0x969696, 0x828282, 0xa2a2a2], intensity: 1.7
-    },
-    {
-        parentIdx: 8, bodyId: -29, orbitR: 18.0, r: 0.72, orbitSpeed: 0.18, spinSpeed: 0.09,
-        budget: DESPINA_BUDGET, colors: [0x909090, 0x9a9a9a, 0x868686, 0xa6a6a6], intensity: 1.7
-    },
-    {
-        parentIdx: 8, bodyId: -30, orbitR: 20.0, r: 0.70, orbitSpeed: 0.14, spinSpeed: 0.07,
-        budget: GALATEA_BUDGET, colors: [0x8e8e8e, 0x989898, 0x848484, 0xa4a4a4], intensity: 1.7
-    },
-    {
-        parentIdx: 8, bodyId: -28, orbitR: 23.0, r: 0.80, orbitSpeed: 0.15, spinSpeed: 0.08,
-        budget: LARISSA_BUDGET, colors: [0x949494, 0x9e9e9e, 0x8a8a8a, 0xaaaaaa], intensity: 1.7
-    },
-    {
-        parentIdx: 8, bodyId: -25, orbitR: 28.0, r: 1.55, orbitSpeed: -0.04, spinSpeed: 0.04,
-        budget: TRITON_BUDGET, colors: [0xf5d5d5, 0xedc5c5, 0xffdada, 0xe8c0c0], intensity: 1.8
-    },
-    {
-        parentIdx: 8, bodyId: -33, orbitR: 34.0, r: 0.48, orbitSpeed: 0.10, spinSpeed: 0.05,
-        budget: HIPPOCAMP_BUDGET, colors: [0x999999, 0xa3a3a3, 0x909090, 0xb0b0b0], intensity: 1.6
-    },
-    {
-        parentIdx: 8, bodyId: -26, orbitR: 40.0, r: 1.25, orbitSpeed: 0.12, spinSpeed: 0.06,
-        budget: PROTEUS_BUDGET, colors: [0x808080, 0x8a8a8a, 0x767676, 0x969696], intensity: 1.7
-    },
-    {
-        parentIdx: 8, bodyId: -27, orbitR: 48.0, r: 0.76, orbitSpeed: 0.008, spinSpeed: 0.01,
-        budget: NEREID_BUDGET, colors: [0xa0a0a0, 0x969696, 0xababab, 0x8c8c8c], intensity: 1.6
-    },
-    {
-        parentIdx: 8, bodyId: -34, orbitR: 57.0, r: 0.55, orbitSpeed: 0.005, spinSpeed: 0.006,
-        budget: HALIMEDE_BUDGET, colors: [0x909090, 0x9a9a9a, 0x888888, 0xa2a2a2], intensity: 1.5
-    },
-    {
-        parentIdx: 8, bodyId: -35, orbitR: 65.0, r: 0.52, orbitSpeed: 0.004, spinSpeed: 0.005,
-        budget: SAO_BUDGET, colors: [0x8e8e8e, 0x989898, 0x868686, 0xa0a0a0], intensity: 1.5
-    },
-    {
-        parentIdx: 8, bodyId: -36, orbitR: 74.0, r: 0.50, orbitSpeed: 0.005, spinSpeed: 0.006,
-        budget: LAOMEDEIA_BUDGET, colors: [0x8c8c8c, 0x969696, 0x848484, 0x9e9e9e], intensity: 1.5
-    },
-    {
-        parentIdx: 8, bodyId: -37, orbitR: 82.0, r: 0.50, orbitSpeed: 0.003, spinSpeed: 0.004,
-        budget: PSAMATHE_BUDGET, colors: [0x8a8a8a, 0x949494, 0x828282, 0x9c9c9c], intensity: 1.5
-    },
-    {
-        parentIdx: 8, bodyId: -38, orbitR: 92.0, r: 0.52, orbitSpeed: 0.002, spinSpeed: 0.003,
-        budget: NESO_BUDGET, colors: [0x888888, 0x929292, 0x808080, 0x9a9a9a], intensity: 1.5
-    },
+    // Earth
+    { parentIdx: 3, bodyId: -6, orbitR: 10.0, r: 1.2, orbitSpeed: 0.04, spinSpeed: 0.02, budget: 400, colors: [0xbab6ae, 0xa29e96, 0xcac6be, 0x8c877f] },
+    // Mars
+    { parentIdx: 4, bodyId: -7, orbitR: 7.0, r: 0.60, orbitSpeed: 0.08, spinSpeed: 0.05, budget: 200, colors: [0x8c7860, 0x73624f, 0x99846c, 0x615344] },
+    { parentIdx: 4, bodyId: -8, orbitR: 10.0, r: 0.48, orbitSpeed: 0.03, spinSpeed: 0.03, budget: 150, colors: [0x9a8975, 0xa89580, 0x8d7d6b, 0xb0a090] },
+    // Jupiter
+    { parentIdx: 5, bodyId: -9, orbitR: 19.5, r: 1.3, orbitSpeed: 0.10, spinSpeed: 0.06, budget: 350, colors: [0xd9bc45, 0xc98b2c, 0xe6d470, 0xaa641c] },
+    { parentIdx: 5, bodyId: -10, orbitR: 25.0, r: 1.1, orbitSpeed: 0.06, spinSpeed: 0.04, budget: 320, colors: [0xd9d2c5, 0xc4b090, 0xe0dbd0, 0xb5a48a] },
+    { parentIdx: 5, bodyId: -11, orbitR: 32.0, r: 1.55, orbitSpeed: 0.04, spinSpeed: 0.035, budget: 450, colors: [0x998c7c, 0xaba090, 0x7d7060, 0xbab0a2] },
+    { parentIdx: 5, bodyId: -12, orbitR: 39.0, r: 1.45, orbitSpeed: 0.025, spinSpeed: 0.025, budget: 380, colors: [0x6b5d50, 0x7a6d5f, 0x5c4f42, 0x8a7d6f] },
+    // Saturn
+    { parentIdx: 6, bodyId: -19, orbitR: 24.0, r: 0.65, orbitSpeed: 0.12, spinSpeed: 0.05, budget: 220, colors: [0xc0bdb8, 0xadaaa5, 0xceccc8, 0x9b9892] },
+    { parentIdx: 6, bodyId: -14, orbitR: 27.0, r: 0.75, orbitSpeed: 0.08, spinSpeed: 0.045, budget: 280, colors: [0xdbe3ea, 0xcdd8e3, 0xe2e8ee, 0xc2d0de] },
+    { parentIdx: 6, bodyId: -18, orbitR: 30.0, r: 0.82, orbitSpeed: 0.06, spinSpeed: 0.04, budget: 260, colors: [0xd4d2ce, 0xc8c5c0, 0xdfddd8, 0xbcb9b4] },
+    { parentIdx: 6, bodyId: -17, orbitR: 34.0, r: 0.85, orbitSpeed: 0.05, spinSpeed: 0.04, budget: 270, colors: [0xcac7c2, 0xbab7b2, 0xd8d5d0, 0xa8a5a0] },
+    { parentIdx: 6, bodyId: -15, orbitR: 38.0, r: 1.02, orbitSpeed: 0.035, spinSpeed: 0.035, budget: 320, colors: [0xc0bdb8, 0xb2afaa, 0xceccc8, 0xa09d98] },
+    { parentIdx: 6, bodyId: -13, orbitR: 48.0, r: 1.55, orbitSpeed: 0.025, spinSpeed: 0.03, budget: 500, colors: [0xc98438, 0xb8732a, 0xd6964c, 0xa66320] },
+    { parentIdx: 6, bodyId: -16, orbitR: 62.0, r: 0.98, orbitSpeed: 0.015, spinSpeed: 0.02, budget: 300, colors: [0x423830, 0x332b24, 0xc9c4bc, 0xb8b2aa] },
+    // Uranus
+    { parentIdx: 7, bodyId: -20, orbitR: 12.5, r: 0.68, orbitSpeed: 0.10, spinSpeed: 0.05, budget: 240, colors: [0x9a8f82, 0x8a7e72, 0xa89e92, 0x786c60] },
+    { parentIdx: 7, bodyId: -21, orbitR: 17.5, r: 1.15, orbitSpeed: 0.07, spinSpeed: 0.04, budget: 340, colors: [0xbab4ac, 0xc8c2ba, 0xa8a29a, 0x9c968e] },
+    { parentIdx: 7, bodyId: -22, orbitR: 22.5, r: 1.15, orbitSpeed: 0.05, spinSpeed: 0.03, budget: 340, colors: [0x58534c, 0x656058, 0x4b4640, 0x706b62] },
+    { parentIdx: 7, bodyId: -23, orbitR: 28.0, r: 1.55, orbitSpeed: 0.035, spinSpeed: 0.035, budget: 450, colors: [0x9c8f84, 0x8c7f74, 0xaba094, 0x7d7066] },
+    { parentIdx: 7, bodyId: -24, orbitR: 36.5, r: 1.48, orbitSpeed: 0.025, spinSpeed: 0.025, budget: 420, colors: [0x786b66, 0x695d58, 0x887a74, 0x5c504b] },
+    // Neptune
+    { parentIdx: 8, bodyId: -32, orbitR: 13.0, r: 0.65, orbitSpeed: 0.22, spinSpeed: 0.11, budget: 190, colors: [0x888684, 0x949290, 0x7c7a78, 0xa09e9c] },
+    { parentIdx: 8, bodyId: -31, orbitR: 15.5, r: 0.68, orbitSpeed: 0.20, spinSpeed: 0.10, budget: 200, colors: [0x8c8a88, 0x969492, 0x807e7c, 0xa2a09e] },
+    { parentIdx: 8, bodyId: -29, orbitR: 18.0, r: 0.72, orbitSpeed: 0.18, spinSpeed: 0.09, budget: 220, colors: [0x908e8c, 0x9a9896, 0x848280, 0xa6a4a2] },
+    { parentIdx: 8, bodyId: -30, orbitR: 20.0, r: 0.70, orbitSpeed: 0.14, spinSpeed: 0.07, budget: 210, colors: [0x8e8c8a, 0x989694, 0x82807e, 0xa4a2a0] },
+    { parentIdx: 8, bodyId: -28, orbitR: 23.0, r: 0.80, orbitSpeed: 0.15, spinSpeed: 0.08, budget: 240, colors: [0x949290, 0x9e9c9a, 0x888684, 0xaaaaaa] },
+    { parentIdx: 8, bodyId: -25, orbitR: 28.0, r: 1.55, orbitSpeed: -0.04, spinSpeed: 0.04, budget: 500, colors: [0xd6bfb6, 0xc7ada2, 0xdfc9c0, 0xb89c90] },
+    { parentIdx: 8, bodyId: -33, orbitR: 34.0, r: 0.48, orbitSpeed: 0.10, spinSpeed: 0.05, budget: 150, colors: [0x999795, 0xa3a19f, 0x8d8b89, 0xafadaa] },
+    { parentIdx: 8, bodyId: -26, orbitR: 40.0, r: 1.25, orbitSpeed: 0.12, spinSpeed: 0.06, budget: 350, colors: [0x82807e, 0x8c8a88, 0x767472, 0x989694] },
+    { parentIdx: 8, bodyId: -27, orbitR: 48.0, r: 0.76, orbitSpeed: 0.008, spinSpeed: 0.01, budget: 200, colors: [0x9e9c9a, 0x92908e, 0xa8a6a4, 0x868482] },
+    { parentIdx: 8, bodyId: -34, orbitR: 57.0, r: 0.55, orbitSpeed: 0.005, spinSpeed: 0.006, budget: 160, colors: [0x908e8c, 0x9a9896, 0x868482, 0xa2a09e] },
+    { parentIdx: 8, bodyId: -35, orbitR: 65.0, r: 0.52, orbitSpeed: 0.004, spinSpeed: 0.005, budget: 160, colors: [0x8e8c8a, 0x989694, 0x848280, 0xa09e9c] },
+    { parentIdx: 8, bodyId: -36, orbitR: 74.0, r: 0.50, orbitSpeed: 0.005, spinSpeed: 0.006, budget: 150, colors: [0x8c8a88, 0x969492, 0x82807e, 0x9e9c9a] },
+    { parentIdx: 8, bodyId: -37, orbitR: 82.0, r: 0.50, orbitSpeed: 0.003, spinSpeed: 0.004, budget: 150, colors: [0x8a8886, 0x949290, 0x807e7c, 0x9c9a98] },
+    { parentIdx: 8, bodyId: -38, orbitR: 92.0, r: 0.52, orbitSpeed: 0.002, spinSpeed: 0.003, budget: 150, colors: [0x888684, 0x92908e, 0x7e7c7a, 0x9a9896] }
 ];
-// Initialize moon orbit angles (random start positions)
-const moonOrbitAnglesMap = {};
-SOLAR_SYSTEM_MOONS.forEach(m => { moonOrbitAnglesMap[m.bodyId] = Math.random() * Math.PI * 2; });
-// Fast lookup for animation
-const moonDataByBodyId = {};
-SOLAR_SYSTEM_MOONS.forEach(m => { moonDataByBodyId[m.bodyId] = m; });
 
-// --- 4. INDIVIDUAL PLANET VIEW DATA (for fist-switch cycling) ---
-// Each planet has its natural satellites embedded with real colors
+const orbitAngles = BODIES.map(() => Math.random() * Math.PI * 2);
+const moonOrbitAnglesMap = {};
+const moonDataByBodyId = {};
+SOLAR_SYSTEM_MOONS.forEach((m) => {
+    moonOrbitAnglesMap[m.bodyId] = Math.random() * Math.PI * 2;
+    moonDataByBodyId[m.bodyId] = m;
+});
+
+// --- 4. INDIVIDUAL PLANET VIEW DATA ---
 const PLANET_VIEWS = [
-    { name: "Solar System", isSolarSystem: true },
-    { name: "Sun", radius: 65, main: 0xff5500, second: 0xffbb00, third: 0xff2200 },
-    { name: "Mercury", radius: 20, main: 0x8c7e72, second: 0xa09488, third: 0x6e6258 },
-    { name: "Venus", radius: 30, main: 0xffcc55, second: 0xeea830 },
+    { name: 'Solar System', isSolarSystem: true, accent: '#ffaa44' },
+    { name: 'Sun', radius: 65, main: 0xff9900, second: 0xffcc33, third: 0xff5500, accent: '#ffaa44' },
+    { name: 'Mercury', radius: 20, realMoonCount: 0, main: 0x8c847c, second: 0xa09890, third: 0x6b645c, accent: '#c4b59f' },
+    { name: 'Venus', radius: 30, realMoonCount: 0, main: 0xdcb978, second: 0xc99c52, third: 0xebd3a2, accent: '#f0cf86' },
     {
-        name: "Earth", radius: 35, main: 0x0066ff, second: 0x00cc44, moons: [
-            { name: "Moon", orbitR: 85, r: 12.0, speed: 0.025, main: 0xB8B4AA, second: 0x8A8478, third: 0xD0CCC4, fourth: 0x6E6860, fifth: 0xC8C4BC, particles: 6000 }
+        name: 'Earth', radius: 35, realMoonCount: 1, main: 0x1a5ca8, second: 0x2f7e3d, accent: '#5aa9ff',
+        moons: [
+            { name: 'Moon', orbitR: 85, r: 12.0, speed: 0.025, main: 0xb8b4aa, second: 0x8a8478, third: 0xcac6be, particles: 6000 }
         ]
     },
-    { name: "Moon", radius: 40, main: 0xB8B4AA, second: 0x8A8478, third: 0xD0CCC4 },
+    { name: 'Moon', radius: 40, main: 0xb8b4aa, second: 0x8a8478, third: 0xcac6be, accent: '#d8d4cc' },
     {
-        name: "Mars", radius: 25, main: 0xff2200, second: 0xee3300, moons: [
-            { name: "Phobos", orbitR: 39, r: 3.0, speed: 0.08, main: 0x6B5B4D, second: 0x544838, third: 0x7A6A58, particles: 800 },
-            { name: "Deimos", orbitR: 56, r: 2.5, speed: 0.03, main: 0x7A6850, second: 0x635540, third: 0x8B7960, particles: 600 }
-        ]
-    },
-    {
-        name: "Jupiter", radius: 60, main: 0xeeaa55, second: 0xcc7733, third: 0xffcc88, moons: [
-            { name: "Io", orbitR: 93, r: 4.0, speed: 0.10, main: 0xE8D040, second: 0xE09828, third: 0xF8F0C0, particles: 800 },
-            { name: "Europa", orbitR: 117, r: 3.3, speed: 0.06, main: 0xF0E8D0, second: 0xC4AA78, third: 0xE0D4B8, particles: 700 },
-            { name: "Ganymede", orbitR: 146, r: 4.6, speed: 0.04, main: 0x908474, second: 0xB8AC9C, third: 0x685C4C, particles: 900 },
-            { name: "Callisto", orbitR: 180, r: 4.2, speed: 0.025, main: 0x4A3C30, second: 0x5C4E42, third: 0x3A2C22, particles: 850 }
+        name: 'Mars', radius: 25, realMoonCount: 2, main: 0xc45131, second: 0xa64026, third: 0xd46a45, accent: '#ef7156',
+        moons: [
+            { name: 'Phobos', orbitR: 39, r: 3.0, speed: 0.08, main: 0x7d6c5a, second: 0x635545, third: 0x8f7d69, particles: 800 },
+            { name: 'Deimos', orbitR: 56, r: 2.5, speed: 0.03, main: 0x8c7b67, second: 0x736452, third: 0x9c8b76, particles: 600 }
         ]
     },
     {
-        name: "Saturn", radius: 52, main: 0xffdd77, hasRings: true, ringClr: 0xeedd88, moons: [
-            { name: "Mimas", orbitR: 144, r: 2.0, speed: 0.12, main: 0xD4D0C8, second: 0xC0BCB4, third: 0xDEDAD2, particles: 350 },
-            { name: "Enceladus", orbitR: 162, r: 2.4, speed: 0.08, main: 0xFCFCFA, second: 0xF0F6FF, third: 0xE8F0F8, particles: 400 },
-            { name: "Tethys", orbitR: 181, r: 2.7, speed: 0.06, main: 0xEAE6E0, second: 0xDCD8D2, third: 0xF0ECE6, particles: 450 },
-            { name: "Dione", orbitR: 203, r: 2.7, speed: 0.05, main: 0xDCD8D0, second: 0xC4C0B8, third: 0xE4E0D8, particles: 450 },
-            { name: "Rhea", orbitR: 226, r: 3.1, speed: 0.035, main: 0xD0CCC4, second: 0xC0BCB4, third: 0xDCD8D0, particles: 550 },
-            { name: "Titan", orbitR: 267, r: 4.8, speed: 0.025, main: 0xCC8030, second: 0xE09838, third: 0xA86820, particles: 900 },
-            { name: "Iapetus", orbitR: 322, r: 3.0, speed: 0.015, main: 0x28201A, second: 0xE0D8D0, third: 0x1A1410, particles: 500 }
+        name: 'Jupiter', radius: 60, realMoonCount: 115, main: 0xd4b692, second: 0xb87e4b, third: 0x995e37, accent: '#e3b278',
+        moons: [
+            { name: 'Io', orbitR: 93, r: 4.0, speed: 0.10, main: 0xd9bc45, second: 0xc98b2c, third: 0xe6d470, particles: 800 },
+            { name: 'Europa', orbitR: 117, r: 3.3, speed: 0.06, main: 0xd9d2c5, second: 0xc4aa78, third: 0xe0d8c8, particles: 700 },
+            { name: 'Ganymede', orbitR: 146, r: 4.6, speed: 0.04, main: 0x94897a, second: 0xb5aba0, third: 0x6e6254, particles: 900 },
+            { name: 'Callisto', orbitR: 180, r: 4.2, speed: 0.025, main: 0x5c4e42, second: 0x6e5f52, third: 0x45382e, particles: 850 }
         ]
     },
     {
-        name: "Uranus", radius: 42, main: 0x22ccff, second: 0x55eeff, moons: [
-            { name: "Miranda", orbitR: 70, r: 2.5, speed: 0.10, main: 0x908880, second: 0x706860, third: 0xB0A8A0, particles: 450 },
-            { name: "Ariel", orbitR: 91, r: 3.5, speed: 0.07, main: 0xBCB4AC, second: 0xCCC4BC, third: 0xA49C94, particles: 600 },
-            { name: "Umbriel", orbitR: 112, r: 3.5, speed: 0.05, main: 0x444038, second: 0x545048, third: 0x363228, particles: 600 },
-            { name: "Titania", orbitR: 140, r: 4.5, speed: 0.035, main: 0x887C74, second: 0x9C9088, third: 0x746860, particles: 750 },
-            { name: "Oberon", orbitR: 168, r: 4.2, speed: 0.025, main: 0x6C6058, second: 0x7C6450, third: 0x5C5048, particles: 700 }
+        name: 'Saturn', radius: 52, realMoonCount: 293, main: 0xd6c18d, second: 0xbda36b, hasRings: true, ringClr: 0xdcc89f, accent: '#f2dfad',
+        moons: [
+            { name: 'Mimas', orbitR: 144, r: 2.0, speed: 0.12, main: 0xc4c0b8, second: 0xb0aca4, third: 0xd2cec6, particles: 350 },
+            { name: 'Enceladus', orbitR: 162, r: 2.4, speed: 0.08, main: 0xdbe3ea, second: 0xcdd8e3, third: 0xe2e8ee, particles: 400 },
+            { name: 'Tethys', orbitR: 181, r: 2.7, speed: 0.06, main: 0xd4d0ca, second: 0xc4c0ba, third: 0xdedad4, particles: 450 },
+            { name: 'Dione', orbitR: 203, r: 2.7, speed: 0.05, main: 0xcac6be, second: 0xb6b2aa, third: 0xd6d2ca, particles: 450 },
+            { name: 'Rhea', orbitR: 226, r: 3.1, speed: 0.035, main: 0xc0bcb4, second: 0xb0aca4, third: 0xcecac2, particles: 550 },
+            { name: 'Titan', orbitR: 267, r: 4.8, speed: 0.025, main: 0xc98438, second: 0xd6964c, third: 0xa66320, particles: 900 },
+            { name: 'Iapetus', orbitR: 322, r: 3.0, speed: 0.015, main: 0x3b3129, second: 0xc9c2b8, third: 0x261f1a, particles: 500 }
         ]
     },
     {
-        name: "Neptune", radius: 40, main: 0x2255ff, second: 0x3377ff, moons: [
-            { name: "Naiad", orbitR: 60, r: 1.8, speed: 0.22, main: 0x7A7878, second: 0x8A8888, third: 0x6E6C6C, particles: 250 },
-            { name: "Thalassa", orbitR: 68, r: 1.9, speed: 0.20, main: 0x7C7A7A, second: 0x8C8A8A, third: 0x706E6E, particles: 250 },
-            { name: "Despina", orbitR: 78, r: 2.0, speed: 0.18, main: 0x808080, second: 0x909090, third: 0x747474, particles: 300 },
-            { name: "Galatea", orbitR: 88, r: 2.0, speed: 0.14, main: 0x7E7E7E, second: 0x8E8E8E, third: 0x727272, particles: 300 },
-            { name: "Larissa", orbitR: 100, r: 2.2, speed: 0.15, main: 0x868686, second: 0x969696, third: 0x7A7A7A, particles: 350 },
-            { name: "Hippocamp", orbitR: 114, r: 1.5, speed: 0.10, main: 0x787878, second: 0x888888, third: 0x6C6C6C, particles: 220 },
-            { name: "Proteus", orbitR: 131, r: 3.5, speed: 0.12, main: 0x808080, second: 0x909090, third: 0x747474, particles: 600 },
-            { name: "Triton", orbitR: 157, r: 4.5, speed: -0.04, main: 0xE4CCC0, second: 0xD4B8A8, third: 0xF0DED4, particles: 1000 },
-            { name: "Nereid", orbitR: 192, r: 2.5, speed: 0.008, main: 0x8C8888, second: 0x9C9898, third: 0x7C7878, particles: 450 },
-            { name: "Halimede", orbitR: 228, r: 1.8, speed: 0.005, main: 0x888888, second: 0x989898, third: 0x787878, particles: 250 },
-            { name: "Sao", orbitR: 257, r: 1.8, speed: 0.004, main: 0x868686, second: 0x969696, third: 0x787878, particles: 250 },
-            { name: "Laomedeia", orbitR: 285, r: 1.5, speed: 0.005, main: 0x848484, second: 0x949494, third: 0x767676, particles: 220 },
-            { name: "Psamathe", orbitR: 314, r: 1.5, speed: 0.003, main: 0x828282, second: 0x929292, third: 0x747474, particles: 220 },
-            { name: "Neso", orbitR: 342, r: 1.8, speed: 0.002, main: 0x808080, second: 0x909090, third: 0x727272, particles: 250 }
+        name: 'Uranus', radius: 42, realMoonCount: 29, main: 0x5cc4d6, second: 0x7ad6e3, third: 0x46b0c4, accent: '#62e0f5',
+        moons: [
+            { name: 'Miranda', orbitR: 70, r: 2.5, speed: 0.10, main: 0x908880, second: 0x756d65, third: 0xa8a098, particles: 450 },
+            { name: 'Ariel', orbitR: 91, r: 3.5, speed: 0.07, main: 0xbab4ac, second: 0xc8c2ba, third: 0xa49e96, particles: 600 },
+            { name: 'Umbriel', orbitR: 112, r: 3.5, speed: 0.05, main: 0x565149, second: 0x666058, third: 0x423d36, particles: 600 },
+            { name: 'Titania', orbitR: 140, r: 4.5, speed: 0.035, main: 0x90837a, second: 0xa4968c, third: 0x786b62, particles: 750 },
+            { name: 'Oberon', orbitR: 168, r: 4.2, speed: 0.025, main: 0x746660, second: 0x85756c, third: 0x5e524c, particles: 700 }
+        ]
+    },
+    {
+        name: 'Neptune', radius: 40, realMoonCount: 16, main: 0x2c59cf, second: 0x3f70e8, third: 0x1e40a8, accent: '#6590ff',
+        moons: [
+            { name: 'Naiad', orbitR: 60, r: 1.8, speed: 0.22, main: 0x828080, second: 0x929090, third: 0x747272, particles: 250 },
+            { name: 'Thalassa', orbitR: 68, r: 1.9, speed: 0.20, main: 0x848282, second: 0x949292, third: 0x767474, particles: 250 },
+            { name: 'Despina', orbitR: 78, r: 2.0, speed: 0.18, main: 0x868484, second: 0x969494, third: 0x787676, particles: 300 },
+            { name: 'Galatea', orbitR: 88, r: 2.0, speed: 0.14, main: 0x858383, second: 0x959393, third: 0x777575, particles: 300 },
+            { name: 'Larissa', orbitR: 100, r: 2.2, speed: 0.15, main: 0x8a8888, second: 0x9a9898, third: 0x7c7a7a, particles: 350 },
+            { name: 'Hippocamp', orbitR: 114, r: 1.5, speed: 0.10, main: 0x807e7e, second: 0x908e8e, third: 0x727070, particles: 220 },
+            { name: 'Proteus', orbitR: 131, r: 3.5, speed: 0.12, main: 0x828080, second: 0x929090, third: 0x747272, particles: 600 },
+            { name: 'Triton', orbitR: 157, r: 4.5, speed: -0.04, main: 0xd6bfb6, second: 0xc7ada2, third: 0xdfc9c0, particles: 1000 },
+            { name: 'Nereid', orbitR: 192, r: 2.5, speed: 0.008, main: 0x908c8c, second: 0xa09c9c, third: 0x807c7c, particles: 450 },
+            { name: 'Halimede', orbitR: 228, r: 1.8, speed: 0.005, main: 0x8a8888, second: 0x9a9898, third: 0x7c7a7a, particles: 250 },
+            { name: 'Sao', orbitR: 257, r: 1.8, speed: 0.004, main: 0x888686, second: 0x989696, third: 0x7a7878, particles: 250 },
+            { name: 'Laomedeia', orbitR: 285, r: 1.5, speed: 0.005, main: 0x868484, second: 0x969494, third: 0x787676, particles: 220 },
+            { name: 'Psamathe', orbitR: 314, r: 1.5, speed: 0.003, main: 0x848282, second: 0x949292, third: 0x767474, particles: 220 },
+            { name: 'Neso', orbitR: 342, r: 1.8, speed: 0.002, main: 0x828080, second: 0x929090, third: 0x747272, particles: 250 }
         ]
     }
 ];
 
-// Moon orbit state for planet view animation
 let planetViewMoonAngles = [];
 let currentPlanetViewMoons = [];
-
 let currentViewIndex = 0;
 let isSolarSystemView = true;
 
-// Volumetric sphere helper: places particles inside the sphere volume
-// surfaceBias = fraction put in outer shell (for surface texture detail)
-function randomInSphere(r, surfaceBias) {
-    const th = Math.random() * Math.PI * 2;
-    const ph = Math.acos(2 * Math.random() - 1);
-    const isSurf = Math.random() < surfaceBias;
-    const rd = isSurf
-        ? r * (0.82 + Math.random() * 0.18)   // outer shell 82-100% radius (thicker shell = more surface detail)
-        : r * Math.cbrt(Math.random()) * 0.82; // interior fill up to 82%
+// Build crisp inclined LineLoop orbits for the solar system
+function buildSolarSystemOrbitLines() {
+    const segments = 160;
+    const lineMat = new THREE.LineBasicMaterial({
+        color: 0x4b74b8,
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false
+    });
+
+    for (let b = 1; b < BODIES.length; b++) {
+        const body = BODIES[b];
+        const incSin = Math.sin(body.inc || 0);
+        const pts = [];
+        for (let s = 0; s < segments; s++) {
+            const a = (s / segments) * Math.PI * 2;
+            pts.push(new THREE.Vector3(
+                Math.cos(a) * body.orbitR,
+                Math.sin(a) * body.orbitR * incSin,
+                Math.sin(a) * body.orbitR
+            ));
+        }
+        orbitLinesGroup.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
+    }
+}
+buildSolarSystemOrbitLines();
+
+let moonOrbitLineMat = null;
+function rebuildMoonOrbitLines(moons) {
+    while (moonOrbitLinesGroup.children.length > 0) {
+        moonOrbitLinesGroup.children.pop().geometry.dispose();
+    }
+    if (moonOrbitLineMat) {
+        moonOrbitLineMat.dispose();
+        moonOrbitLineMat = null;
+    }
+    if (!moons || moons.length === 0) return;
+
+    const segments = 128;
+    moonOrbitLineMat = new THREE.LineBasicMaterial({
+        color: 0x5c7db5,
+        transparent: true,
+        opacity: 0.32,
+        depthWrite: false
+    });
+    for (const moon of moons) {
+        const pts = [];
+        for (let s = 0; s < segments; s++) {
+            const a = (s / segments) * Math.PI * 2;
+            pts.push(new THREE.Vector3(Math.cos(a) * moon.orbitR, 0, Math.sin(a) * moon.orbitR));
+        }
+        moonOrbitLinesGroup.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), moonOrbitLineMat));
+    }
+}
+
+// --- BUILD PLANET NAVIGATION BAR ---
+const navButtons = [];
+PLANET_VIEWS.forEach((view, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nav-pill';
+    btn.textContent = view.name;
+    btn.addEventListener('click', () => {
+        if (idx === 0) resetCameraState(false);
+        focusedPlanetIdx = -1;
+        focusTransition = 0;
+        switchView(idx);
+    });
+    planetNavEl.appendChild(btn);
+    navButtons.push(btn);
+});
+
+function setTitleTheme(text, accentHex, subtitleText) {
+    if (planetNameEl.textContent !== text) planetNameEl.textContent = text;
+    if (accentHex) {
+        planetNameEl.style.color = accentHex;
+        planetNameEl.style.textShadow = `0 0 18px ${accentHex}88, 0 0 36px ${accentHex}40`;
+    }
+    if (subtitleText !== undefined && viewSubtitleEl.textContent !== subtitleText) {
+        viewSubtitleEl.textContent = subtitleText;
+    }
+}
+
+function updateActiveNavPill(activeIdx) {
+    navButtons.forEach((btn, i) => btn.classList.toggle('active', i === activeIdx));
+}
+
+// --- PROCEDURAL SPHERE & SURFACE COLOR HELPERS ---
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+
+// Evenly distributed Fibonacci sphere point — gives accurate, uniform, crisp globes
+function fibonacciSpherePoint(i, total, radius) {
+    const y = 1 - (i / Math.max(1, total - 1)) * 2;
+    const rAtY = Math.sqrt(Math.max(0, 1 - y * y));
+    const th = GOLDEN_ANGLE * i;
+    const nx = Math.cos(th) * rAtY;
+    const ny = y;
+    const nz = Math.sin(th) * rAtY;
+    const ph = Math.acos(Math.max(-1, Math.min(1, ny)));
+    const lon = th % (Math.PI * 2);
     return {
-        lx: rd * Math.sin(ph) * Math.cos(th),
-        ly: rd * Math.sin(ph) * Math.sin(th),
-        lz: rd * Math.cos(ph),
-        rd, ph, th
+        lx: nx * radius,
+        ly: ny * radius,
+        lz: nz * radius,
+        nx, ny, nz,
+        ph,
+        th: lon < 0 ? lon + Math.PI * 2 : lon
     };
 }
 
-// --- PROCEDURAL PLANET TEXTURES ---
-// --- Realistic Moon surface coloring based on research ---
-// Maria: dark basaltic plains (~31% near side), iron/titanium-rich, dark grey-blue-brown
-// Highlands (Terrae): lighter grey, anorthositic (calcium-rich feldspar)
-// Craters: scattered dark spots, young ones have bright ray systems (Tycho, Copernicus)
-// Overall: muted brownish-gray, albedo ~0.12
-function applyRealisticMoonColor(c, phi, theta, r) {
-    const lat = phi;  // 0 = north pole, PI = south pole
-    const lon = theta;
-    const normalLat = (lat / Math.PI);  // 0 to 1
-    const normalLon = (lon % (Math.PI * 2)) / (Math.PI * 2);  // 0 to 1
+// Compute ideal world-space particle diameter for seamless coverage on a sphere
+function sphereParticleSize(radius, count, coverage = 1.48) {
+    const spacing = Math.sqrt((4 * Math.PI * radius * radius) / Math.max(1, count));
+    return spacing * coverage;
+}
 
-    // --- Define Maria regions (dark basaltic plains) ---
-    // Use overlapping sine waves to create large irregular dark regions
-    // Simulates: Mare Tranquillitatis, Mare Serenitatis, Mare Imbrium, Oceanus Procellarum
-    const mare1 = Math.sin(lat * 2.5 + 0.8) * Math.cos(lon * 1.3 + 0.5);  // Large mare (Imbrium/Procellarum)
-    const mare2 = Math.sin(lat * 3.2 - 1.2) * Math.sin(lon * 2.1 - 0.3);  // Medium mare (Tranquillitatis/Serenitatis)
-    const mare3 = Math.sin(lat * 1.8 + lon * 0.7) * 0.6;  // Oceanus Procellarum (largest)
-    const mare4 = Math.cos(lat * 4.0 - 0.5) * Math.sin(lon * 1.5 + 1.0) * 0.4;  // Smaller maria
+function applyRealisticMoonColor(c, phi, theta) {
+    const lat = phi;
+    const lon = theta;
+
+    const mare1 = Math.sin(lat * 2.5 + 0.8) * Math.cos(lon * 1.3 + 0.5);
+    const mare2 = Math.sin(lat * 3.2 - 1.2) * Math.sin(lon * 2.1 - 0.3);
+    const mare3 = Math.sin(lat * 1.8 + lon * 0.7) * 0.6;
+    const mare4 = Math.cos(lat * 4.0 - 0.5) * Math.sin(lon * 1.5 + 1.0) * 0.4;
     const mareStrength = Math.max(0, (mare1 + mare2 * 0.8 + mare3 + mare4) * 0.35);
     const isMare = mareStrength > 0.18;
 
-    // --- Crater generation ---
-    // Large craters (~5% of surface)
     const largeCrater = (Math.sin(lat * 15.3 + lon * 12.7) + Math.cos(lat * 9.1 - lon * 18.4)) > 1.6;
-    // Medium craters (~10%)
     const medCrater = (Math.sin(lat * 28.5 + lon * 22.3) + Math.cos(lat * 19.7 - lon * 31.2)) > 1.5;
-    // Small craters / pitting (~15%)
-    const smallCrater = Math.random() > 0.85;
+    const smallCrater = Math.random() > 0.86;
 
-    // --- Bright crater ray systems (Tycho-like, Copernicus-like) ---
-    // Rays radiate from specific points, very bright white streaks
-    const ray1Lat = 2.6, ray1Lon = 4.2; // Tycho-like position
-    const ray1Dist = Math.sqrt((lat - ray1Lat) * (lat - ray1Lat) + (lon - ray1Lon) * (lon - ray1Lon));
-    const ray1Angle = Math.atan2(lat - ray1Lat, lon - ray1Lon);
+    const ray1Dist = Math.hypot(lat - 2.6, lon - 4.2);
+    const ray1Angle = Math.atan2(lat - 2.6, lon - 4.2);
     const isRay1 = ray1Dist > 0.15 && ray1Dist < 1.8 && Math.abs(Math.sin(ray1Angle * 6)) < 0.08;
     const ray1Center = ray1Dist < 0.15;
 
-    const ray2Lat = 1.2, ray2Lon = 2.8; // Copernicus-like
-    const ray2Dist = Math.sqrt((lat - ray2Lat) * (lat - ray2Lat) + (lon - ray2Lon) * (lon - ray2Lon));
-    const ray2Angle = ray2Dist > 0 ? Math.atan2(lat - ray2Lat, lon - ray2Lon) : 0;
+    const ray2Dist = Math.hypot(lat - 1.2, lon - 2.8);
+    const ray2Angle = ray2Dist > 0 ? Math.atan2(lat - 1.2, lon - 2.8) : 0;
     const isRay2 = ray2Dist > 0.12 && ray2Dist < 1.2 && Math.abs(Math.sin(ray2Angle * 5)) < 0.07;
     const ray2Center = ray2Dist < 0.12;
 
-    // --- Surface noise/regolith texture ---
-    const regolithNoise = (Math.random() - 0.5) * 0.06;
-    const fineTexture = Math.sin(lat * 45 + lon * 38) * 0.03 + Math.sin(lat * 67 - lon * 52) * 0.02;
+    const regolithNoise = (Math.random() - 0.5) * 0.05;
+    const fineTexture = Math.sin(lat * 45 + lon * 38) * 0.025 + Math.sin(lat * 67 - lon * 52) * 0.015;
 
-    // --- Apply colors based on region ---
-    // Boosted brightness for additive blending visibility
     if (ray1Center || ray2Center) {
-        // Bright crater center
-        c.setRGB(0.92, 0.90, 0.85);
+        c.setRGB(0.84, 0.82, 0.78);
     } else if (isRay1 || isRay2) {
-        // Bright ray streaks — white-grey
-        c.setRGB(0.95 + Math.random() * 0.05, 0.93 + Math.random() * 0.05, 0.88 + Math.random() * 0.05);
+        c.setRGB(0.80, 0.78, 0.74);
     } else if (isMare) {
-        // Maria — dark basaltic grey-brown (boosted for additive blending)
-        // Different maria have slightly different tones (titanium content varies)
-        const mareVariation = mareStrength * 0.8;
-        const titaniumTint = Math.sin(lon * 3.5) * 0.03;
-        c.setRGB(
-            0.52 + mareVariation * 0.12 + regolithNoise + titaniumTint * 0.3,
-            0.50 + mareVariation * 0.11 + regolithNoise + titaniumTint * 0.5,
-            0.48 + mareVariation * 0.10 + regolithNoise + titaniumTint
-        );
+        const v = mareStrength * 0.1;
+        c.setRGB(0.38 + v + regolithNoise, 0.36 + v + regolithNoise, 0.35 + v + regolithNoise);
     } else {
-        // Highlands — lighter grey (anorthositic)
-        const highlandBase = 0.78 + Math.sin(lat * 5.5 + lon * 3.2) * 0.06;
-        c.setRGB(
-            highlandBase + regolithNoise + fineTexture,
-            highlandBase - 0.01 + regolithNoise + fineTexture,
-            highlandBase - 0.02 + regolithNoise + fineTexture
-        );
+        const base = 0.68 + Math.sin(lat * 5.5 + lon * 3.2) * 0.05;
+        c.setRGB(base + regolithNoise + fineTexture, base - 0.01 + regolithNoise + fineTexture, base - 0.02 + regolithNoise + fineTexture);
     }
 
-    // --- Apply crater darkening on top ---
     if (largeCrater) {
-        c.r *= 0.7; c.g *= 0.7; c.b *= 0.7;
+        c.r *= 0.68; c.g *= 0.68; c.b *= 0.68;
     } else if (medCrater) {
         c.r *= 0.82; c.g *= 0.82; c.b *= 0.82;
     } else if (smallCrater) {
-        const craterDark = 0.92 + Math.random() * 0.05;
-        c.r *= craterDark; c.g *= craterDark; c.b *= craterDark;
+        const d = 0.9 + Math.random() * 0.06;
+        c.r *= d; c.g *= d; c.b *= d;
     }
 
-    // Clamp all channels
-    c.r = Math.max(0, Math.min(1, c.r));
-    c.g = Math.max(0, Math.min(1, c.g));
-    c.b = Math.max(0, Math.min(1, c.b));
+    c.r = Math.max(0, Math.min(0.88, c.r));
+    c.g = Math.max(0, Math.min(0.88, c.g));
+    c.b = Math.max(0, Math.min(0.88, c.b));
 }
 
 function applyRealisticPlanetColor(c, bName, ph, th) {
     const lat = ph;
     const lon = th;
-    let totalDetail = 0;
 
-    if (bName === "Sun") {
-        const sunFlare = Math.sin(lat * 20 + lon * 25) * 0.15 + Math.sin(lat * 8 - lon * 10) * 0.1;
-        c.r = Math.min(1, c.r + sunFlare);
-        c.g = Math.min(1, c.g + sunFlare * 0.8);
-        c.b = Math.min(1, c.b + sunFlare * 0.4);
+    if (bName === 'Sun') {
+        const granule = Math.sin(lat * 20 + lon * 25) * 0.09 + Math.sin(lat * 8 - lon * 10) * 0.07;
+        const flare = Math.sin(lat * 5 + lon * 7) * 0.06;
+        // HDR golden-orange so ONLY the Sun blooms gently without turning white
+        c.setRGB(
+            Math.max(0.75, Math.min(1.22, 1.08 + granule + flare)),
+            Math.max(0.38, Math.min(0.95, 0.70 + granule * 0.85 + flare * 0.7)),
+            Math.max(0.06, Math.min(0.42, 0.16 + granule * 0.5))
+        );
         return;
-    } else if (bName === "Moon") {
-        applyRealisticMoonColor(c, lat, lon, 40);
-        return;
-    } else if (bName === "Earth") {
-        const cloudNoise = Math.sin(lat * 6 + Math.sin(lon * 4)) + Math.sin(lon * 3);
-        const isCloud = cloudNoise > 0.65;
-        const isPole = Math.abs(Math.cos(lat)) > 0.85 + (Math.sin(lon * 4) * 0.05);
-        const isLand = Math.sin(lat * 5 + Math.sin(lon * 4) * 2) > 0.15;
-
-        if (isPole) {
-            c.setRGB(0.9, 0.95, 1.0);
-        } else if (isCloud) {
-            const cloudDensity = Math.random() * 0.2;
-            c.setRGB(0.8 + cloudDensity, 0.85 + cloudDensity, 0.9 + cloudDensity);
-        } else if (isLand) {
-            const desert = Math.abs(lat - Math.PI / 2) < 0.3 && Math.sin(lon * 3) > 0;
-            if (desert) c.setRGB(0.7, 0.6, 0.3); // Desert/Sand
-            else c.setRGB(0.1, 0.4 + Math.random() * 0.1, 0.15); // Forest/Land
-        } else {
-            c.setRGB(0.0, 0.15 + (Math.random() - 0.5) * 0.05, 0.4 + Math.random() * 0.1); // Ocean
-        }
-        return;
-    } else if (bName === "Jupiter") {
-        const bands = Math.sin(lat * 15) + Math.sin(lat * 30) * 0.5 + Math.sin(lat * 50) * 0.25;
-        const turbulence = Math.sin(lon * 8 + bands * 3) * 0.15;
-        totalDetail = bands * 0.12 + turbulence;
-
-        const spotLat = Math.abs(lat - 1.9);
-        const spotLon = Math.abs(lon - Math.PI);
-        const spotDist = Math.sqrt(spotLat * spotLat * 2 + spotLon * spotLon);
-        if (spotDist < 0.25) { // Great Red Spot
-            const mix = 1.0 - (spotDist * 4.0);
-            c.lerp(new THREE.Color(0xd04020), mix);
-            return;
-        }
-    } else if (bName === "Saturn") {
-        const bands = Math.sin(lat * 12) + Math.sin(lat * 25) * 0.3;
-        totalDetail = bands * 0.08 + (Math.random() - 0.5) * 0.03;
-    } else if (bName === "Mars") {
-        const isPole = Math.abs(Math.cos(lat)) > 0.92 + (Math.sin(lon * 3) * 0.02);
-        if (isPole) {
-            c.setRGB(0.9, 0.9, 0.95);
-            return;
-        }
-        const darkPatch = Math.sin(lat * 4 + Math.sin(lon * 3)) > 0.3;
-        if (darkPatch) {
-            c.setRGB(0.4, 0.15, 0.05);
-            totalDetail = (Math.random() - 0.5) * 0.05;
-        } else {
-            c.setRGB(0.7, 0.25, 0.1);
-            totalDetail = (Math.random() - 0.5) * 0.1;
-        }
-    } else if (bName === "Venus") {
-        const streaks = Math.sin(lat * 12 + lon * 2) * 0.1 + Math.sin(lat * 6) * 0.05;
-        totalDetail = streaks;
-    } else if (bName === "Uranus") {
-        // Uranus: cyan-blue ice giant — keep detail in blue/green channels only
-        const faintBands = Math.sin(lat * 8) * 0.04;
-        const storm = (Math.random() > 0.98) ? 0.08 : 0;
-        c.r = Math.max(0, Math.min(1, c.r + faintBands * 0.2));
-        c.g = Math.max(0, Math.min(1, c.g + faintBands * 0.6 + storm * 0.3));
-        c.b = Math.max(0, Math.min(1, c.b + faintBands + storm));
-        return;
-    } else if (bName === "Neptune") {
-        // Neptune: deep blue ice giant — keep strong blue, minimal red
-        const faintBands = Math.sin(lat * 10) * 0.04;
-        const storm = (Math.random() > 0.97) ? 0.1 : 0;
-        c.r = Math.max(0, Math.min(1, c.r + faintBands * 0.15));
-        c.g = Math.max(0, Math.min(1, c.g + faintBands * 0.4 + storm * 0.2));
-        c.b = Math.max(0, Math.min(1, c.b + faintBands + storm));
-        return;
-    } else {
-        const craterNoise = (Math.random() > 0.85) ? -0.2 : (Math.random() - 0.5) * 0.08;
-        totalDetail = craterNoise;
     }
 
-    c.r = Math.max(0, Math.min(1, c.r + totalDetail));
-    c.g = Math.max(0, Math.min(1, c.g + totalDetail));
-    c.b = Math.max(0, Math.min(1, c.b + totalDetail));
+    if (bName === 'Moon') {
+        applyRealisticMoonColor(c, lat, lon);
+        return;
+    }
+
+    if (bName === 'Earth') {
+        const cloudNoise = Math.sin(lat * 6 + Math.sin(lon * 4)) + Math.sin(lon * 3);
+        const isCloud = cloudNoise > 0.72;
+        const isPole = Math.abs(Math.cos(lat)) > 0.86 + Math.sin(lon * 4) * 0.04;
+        const isLand = Math.sin(lat * 5 + Math.sin(lon * 4) * 2) > 0.12;
+
+        if (isPole) {
+            c.setRGB(0.82, 0.86, 0.90);
+        } else if (isCloud) {
+            const d = Math.random() * 0.05;
+            c.setRGB(0.78 + d, 0.81 + d, 0.84 + d);
+        } else if (isLand) {
+            const desert = Math.abs(lat - Math.PI / 2) < 0.32 && Math.sin(lon * 3) > 0;
+            if (desert) c.setRGB(0.70, 0.57, 0.32);
+            else c.setRGB(0.14 + Math.random() * 0.04, 0.44 + Math.random() * 0.09, 0.17);
+        } else {
+            const depth = Math.sin(lat * 8 + lon * 5) * 0.03;
+            c.setRGB(0.05, 0.24 + depth, 0.58 + depth);
+        }
+        return;
+    }
+
+    if (bName === 'Jupiter') {
+        const bands = Math.sin(lat * 14) + Math.sin(lat * 28) * 0.45 + Math.sin(lat * 44) * 0.2;
+        const swirl = Math.sin(lon * 6 + bands * 2.5) * 0.12;
+        const bVal = bands * 0.35 + swirl;
+
+        // Great Red Spot
+        const spotLat = Math.abs(lat - 1.92);
+        const spotLon = Math.abs(lon - Math.PI);
+        const spotDist = Math.sqrt(spotLat * spotLat * 2.4 + spotLon * spotLon * 0.9);
+        if (spotDist < 0.26) {
+            const mix = 1.0 - spotDist / 0.26;
+            c.setRGB(0.78, 0.56, 0.40).lerp(new THREE.Color(0.76, 0.27, 0.16), mix);
+            return;
+        }
+
+        if (bVal > 0.25) c.setRGB(0.84, 0.76, 0.62);       // pale ammonia cream zone
+        else if (bVal > -0.1) c.setRGB(0.76, 0.58, 0.38);  // warm ochre band
+        else if (bVal > -0.35) c.setRGB(0.62, 0.39, 0.24); // russet belt
+        else c.setRGB(0.49, 0.30, 0.19);                   // deep brown belt
+        return;
+    }
+
+    if (bName === 'Saturn') {
+        const bands = Math.sin(lat * 13) * 0.07 + Math.sin(lat * 26) * 0.03;
+        const n = (Math.random() - 0.5) * 0.025;
+        c.setRGB(
+            Math.max(0.50, Math.min(0.86, 0.79 + bands + n)),
+            Math.max(0.42, Math.min(0.79, 0.69 + bands * 0.9 + n)),
+            Math.max(0.28, Math.min(0.60, 0.48 + bands * 0.7 + n))
+        );
+        return;
+    }
+
+    if (bName === 'Mars') {
+        const isPole = Math.abs(Math.cos(lat)) > 0.92 + Math.sin(lon * 3) * 0.02;
+        if (isPole) {
+            c.setRGB(0.86, 0.85, 0.87);
+            return;
+        }
+        const darkPatch = Math.sin(lat * 4 + Math.sin(lon * 3)) > 0.28;
+        const v = (Math.random() - 0.5) * 0.05;
+        if (darkPatch) {
+            c.setRGB(0.45 + v, 0.19 + v * 0.5, 0.12 + v * 0.3);
+        } else {
+            c.setRGB(0.76 + v, 0.32 + v * 0.6, 0.17 + v * 0.4);
+        }
+        return;
+    }
+
+    if (bName === 'Venus') {
+        const streaks = Math.sin(lat * 10 + lon * 2.5) * 0.06 + Math.sin(lat * 5) * 0.04;
+        const n = (Math.random() - 0.5) * 0.02;
+        c.setRGB(
+            Math.max(0.58, Math.min(0.87, 0.82 + streaks + n)),
+            Math.max(0.46, Math.min(0.76, 0.68 + streaks * 0.85 + n)),
+            Math.max(0.26, Math.min(0.56, 0.43 + streaks * 0.6 + n))
+        );
+        return;
+    }
+
+    if (bName === 'Uranus') {
+        const bands = Math.sin(lat * 7) * 0.035 + Math.cos(lat * 2) * 0.03;
+        const n = (Math.random() - 0.5) * 0.02;
+        c.setRGB(
+            Math.max(0.25, Math.min(0.56, 0.38 + bands + n)),
+            Math.max(0.58, Math.min(0.85, 0.76 + bands + n)),
+            Math.max(0.64, Math.min(0.89, 0.82 + bands + n))
+        );
+        return;
+    }
+
+    if (bName === 'Neptune') {
+        const bands = Math.sin(lat * 9) * 0.04;
+        const streak = Math.sin(lon * 4 + lat * 12) > 0.92 ? 0.18 : 0;
+        const darkSpot = Math.hypot((lat - 1.85) * 1.8, lon - 2.4) < 0.25;
+        if (darkSpot) {
+            c.setRGB(0.10, 0.22, 0.56);
+        } else {
+            c.setRGB(
+                Math.max(0.12, Math.min(0.62, 0.18 + bands * 0.3 + streak)),
+                Math.max(0.24, Math.min(0.72, 0.38 + bands * 0.6 + streak)),
+                Math.max(0.58, Math.min(0.90, 0.82 + bands * 0.5 + streak * 0.3))
+            );
+        }
+        return;
+    }
+
+    // Mercury — neutral cratered warm-grey silicate
+    const crater = Math.sin(lat * 18 + lon * 14) + Math.cos(lat * 11 - lon * 21);
+    const tone = crater > 1.35 ? -0.13 : (Math.random() - 0.5) * 0.06;
+    c.setRGB(
+        Math.max(0.28, Math.min(0.74, 0.56 + tone)),
+        Math.max(0.26, Math.min(0.71, 0.53 + tone)),
+        Math.max(0.24, Math.min(0.68, 0.49 + tone))
+    );
+}
+
+function populateBackgroundStars(startGlowIdx, starBaseR, depthRange, debrisCount) {
+    let idx = startGlowIdx;
+    const remaining = Math.min(GLOW_CAPACITY - idx, PARTICLE_COUNT - activeBodyCount - idx);
+    const targetEnd = idx + Math.max(0, remaining);
+    const total = targetEnd - idx;
+    const megaCount = Math.max(40, Math.floor(total * 0.004));
+    const brightCount = Math.max(250, Math.floor(total * 0.032));
+    const mediumCount = Math.max(800, Math.floor(total * 0.095));
+    let sIdx = 0;
+
+    while (idx < targetEnd) {
+        const i3 = idx * 3;
+        const isMega = sIdx < megaCount;
+        const isBright = !isMega && sIdx < megaCount + brightCount;
+        const isMedium = !isMega && !isBright && sIdx < megaCount + brightCount + mediumCount;
+        const isDebris = !isMega && !isBright && !isMedium && sIdx < megaCount + brightCount + mediumCount + debrisCount;
+
+        if (isDebris) {
+            const dist = starBaseR * 0.8 + Math.random() * depthRange * 0.7;
+            const st = Math.random() * Math.PI * 2;
+            const sp = Math.acos(2 * Math.random() - 1);
+            const lx = dist * Math.sin(sp) * Math.cos(st);
+            const ly = dist * Math.cos(sp);
+            const lz = dist * Math.sin(sp) * Math.sin(st);
+            glowLocalOffsets[i3] = lx; glowLocalOffsets[i3 + 1] = ly; glowLocalOffsets[i3 + 2] = lz;
+            glowPositions[i3] = lx; glowPositions[i3 + 1] = ly; glowPositions[i3 + 2] = lz;
+            glowBaseAngles[idx] = Math.atan2(lz, lx);
+            glowBaseRadii[idx] = Math.hypot(lx, lz);
+            glowIds[idx] = -1;
+            glowKinds[idx] = 0;
+            glowPhases[idx] = idx * 11.3;
+
+            const rt = Math.random();
+            let cr, cg, cb;
+            if (rt < 0.25) { cr = 0.9; cg = 0.55; cb = 0.2; }
+            else if (rt < 0.5) { cr = 0.9; cg = 0.78; cb = 0.36; }
+            else if (rt < 0.75) { cr = 0.62; cg = 0.78; cb = 0.95; }
+            else { const g = 0.68 + Math.random() * 0.2; cr = g; cg = g; cb = g; }
+            const brightness = 0.55 + Math.random() * 0.45;
+            glowColors[i3] = cr * brightness; glowColors[i3 + 1] = cg * brightness; glowColors[i3 + 2] = cb * brightness;
+            glowSizes[idx] = Math.random() > 0.78 ? 2.6 : 1.4;
+        } else {
+            const sr = starBaseR + Math.random() * depthRange;
+            const st = Math.random() * Math.PI * 2;
+            const sp = Math.acos(2 * Math.random() - 1);
+            const lx = sr * Math.sin(sp) * Math.cos(st);
+            const ly = sr * Math.cos(sp);
+            const lz = sr * Math.sin(sp) * Math.sin(st);
+            glowLocalOffsets[i3] = lx; glowLocalOffsets[i3 + 1] = ly; glowLocalOffsets[i3 + 2] = lz;
+            glowPositions[i3] = lx; glowPositions[i3 + 1] = ly; glowPositions[i3 + 2] = lz;
+            glowBaseAngles[idx] = Math.atan2(lz, lx);
+            glowBaseRadii[idx] = Math.hypot(lx, lz);
+            glowPhases[idx] = Math.random() * Math.PI * 20;
+
+            if (isMega) {
+                glowIds[idx] = -4;
+                glowKinds[idx] = 1;
+                const t = Math.random();
+                let cr, cg, cb;
+                if (t < 0.4) { cr = 1.0; cg = 1.0; cb = 1.0; }
+                else if (t < 0.65) { cr = 0.75; cg = 0.87; cb = 1.0; }
+                else if (t < 0.85) { cr = 1.0; cg = 0.90; cb = 0.66; }
+                else { cr = 1.0; cg = 0.62; cb = 0.34; }
+                glowColors[i3] = cr * 1.45; glowColors[i3 + 1] = cg * 1.45; glowColors[i3 + 2] = cb * 1.45;
+                glowSizes[idx] = 7.2 + Math.random() * 3.0;
+            } else if (isBright) {
+                glowIds[idx] = -4;
+                glowKinds[idx] = 1;
+                const t = Math.random();
+                let cr, cg, cb;
+                if (t < 0.25) { cr = 1.0; cg = 1.0; cb = 1.0; }
+                else if (t < 0.45) { cr = 0.70; cg = 0.82; cb = 1.0; }
+                else if (t < 0.60) { cr = 1.0; cg = 0.94; cb = 0.78; }
+                else if (t < 0.75) { cr = 1.0; cg = 0.82; cb = 0.48; }
+                else if (t < 0.88) { cr = 1.0; cg = 0.65; cb = 0.36; }
+                else if (t < 0.96) { cr = 1.0; cg = 0.44; cb = 0.32; }
+                else { cr = 0.54; cg = 0.66; cb = 1.0; }
+                glowColors[i3] = cr * 1.1; glowColors[i3 + 1] = cg * 1.1; glowColors[i3 + 2] = cb * 1.1;
+                glowSizes[idx] = 4.2 + Math.random() * 2.0;
+            } else if (isMedium) {
+                glowIds[idx] = -4;
+                glowKinds[idx] = 1;
+                const t = Math.random();
+                let cr, cg, cb;
+                if (t < 0.5) { cr = 1.0; cg = 1.0; cb = 1.0; }
+                else if (t < 0.72) { cr = 0.80; cg = 0.90; cb = 1.0; }
+                else if (t < 0.88) { cr = 1.0; cg = 0.92; cb = 0.70; }
+                else { cr = 1.0; cg = 0.64; cb = 0.42; }
+                glowColors[i3] = cr * 0.82; glowColors[i3 + 1] = cg * 0.82; glowColors[i3 + 2] = cb * 0.82;
+                glowSizes[idx] = 2.6 + Math.random() * 1.2;
+            } else {
+                glowIds[idx] = -1;
+                glowKinds[idx] = 0;
+                const brightness = 0.38 + Math.random() * 0.45;
+                const tint = Math.random();
+                if (tint < 0.6) {
+                    glowColors[i3] = brightness; glowColors[i3 + 1] = brightness; glowColors[i3 + 2] = brightness;
+                } else if (tint < 0.82) {
+                    glowColors[i3] = brightness * 0.8; glowColors[i3 + 1] = brightness * 0.88; glowColors[i3 + 2] = brightness;
+                } else {
+                    glowColors[i3] = brightness; glowColors[i3 + 1] = brightness * 0.9; glowColors[i3 + 2] = brightness * 0.78;
+                }
+                glowSizes[idx] = 1.3 + Math.random() * 0.9;
+            }
+        }
+        idx++;
+        sIdx++;
+    }
+    return idx;
+}
+
+function uploadAllAttributes() {
+    bodyGeometry.setDrawRange(0, activeBodyCount);
+    bodyGeometry.attributes.position.needsUpdate = true;
+    bodyGeometry.attributes.color.needsUpdate = true;
+    bodyGeometry.attributes.aNormal.needsUpdate = true;
+    bodyGeometry.attributes.size.needsUpdate = true;
+
+    glowGeometry.setDrawRange(0, activeGlowCount);
+    glowGeometry.attributes.position.needsUpdate = true;
+    glowGeometry.attributes.color.needsUpdate = true;
+    glowGeometry.attributes.size.needsUpdate = true;
+    glowGeometry.attributes.aKind.needsUpdate = true;
+    glowGeometry.attributes.aPhase.needsUpdate = true;
 }
 
 // --- 5. GENERATE SOLAR SYSTEM VIEW ---
 function generateSolarSystem() {
-    let idx = 0;
-    bodyRanges = [];
+    let bIdx = 0;
+    const tempColor = new THREE.Color();
 
     for (let b = 0; b < BODIES.length; b++) {
         const body = BODIES[b];
         const budget = BODY_BUDGETS[b];
-        const startIdx = idx;
         const angle = orbitAngles[b];
         const ox = Math.cos(angle) * body.orbitR;
         const oz = Math.sin(angle) * body.orbitR;
-        // Orbital inclination: Y offset of orbit centre at current angle
         const oy = Math.sin(angle) * body.orbitR * Math.sin(body.inc || 0);
+        const sphereN = body.hasRings ? Math.floor(budget * 0.6) : budget;
+        const pSize = sphereParticleSize(body.r, sphereN, 1.52);
+
+        for (let p = 0; p < sphereN; p++) {
+            const i3 = bIdx * 3;
+            const pt = fibonacciSpherePoint(p, sphereN, body.r);
+            bodyLocalOffsets[i3] = pt.lx;
+            bodyLocalOffsets[i3 + 1] = pt.ly;
+            bodyLocalOffsets[i3 + 2] = pt.lz;
+            // Sun uses zero normal so it glows uniformly without limb darkening
+            if (b === 0) {
+                bodyLocalNormals[i3] = 0; bodyLocalNormals[i3 + 1] = 0; bodyLocalNormals[i3 + 2] = 0;
+                bodyNormals[i3] = 0; bodyNormals[i3 + 1] = 0; bodyNormals[i3 + 2] = 0;
+            } else {
+                bodyLocalNormals[i3] = pt.nx; bodyLocalNormals[i3 + 1] = pt.ny; bodyLocalNormals[i3 + 2] = pt.nz;
+                bodyNormals[i3] = pt.nx; bodyNormals[i3 + 1] = pt.ny; bodyNormals[i3 + 2] = pt.nz;
+            }
+            bodyPositions[i3] = ox + pt.lx;
+            bodyPositions[i3 + 1] = oy + pt.ly;
+            bodyPositions[i3 + 2] = oz + pt.lz;
+            bodyIds[bIdx] = b;
+
+            tempColor.setHex(body.clrs[Math.floor(Math.random() * body.clrs.length)]);
+            applyRealisticPlanetColor(tempColor, body.name, pt.ph, pt.th);
+            bodyColors[i3] = tempColor.r;
+            bodyColors[i3 + 1] = tempColor.g;
+            bodyColors[i3 + 2] = tempColor.b;
+            bodySizes[bIdx] = pSize;
+            bIdx++;
+        }
 
         if (body.hasRings) {
-            const sphereN = Math.floor(budget * 0.6);
             const ringN = budget - sphereN;
+            const rMin = body.r * 1.3;
+            const rMax = body.r * 2.55;
+            const rMinSq = rMin * rMin;
+            const rMaxSq = rMax * rMax;
+            const ringArea = Math.PI * (rMaxSq - rMinSq);
+            const ringSize = Math.sqrt(ringArea / ringN) * 1.32;
 
-            for (let p = 0; p < sphereN; p++) {
-                const i3 = idx * 3;
-                // Volumetric sphere: 75% outer shell + 25% interior for true 3D sphere shape
-                const { lx, ly, lz, rd, ph, th } = randomInSphere(body.r, 0.75);
-                localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-                basePositions[i3] = ox + lx; basePositions[i3 + 1] = oy + ly; basePositions[i3 + 2] = oz + lz;
-                particleBodyId[idx] = b;
-                const c = new THREE.Color(body.clrs[Math.floor(Math.random() * body.clrs.length)]);
-
-                applyRealisticPlanetColor(c, body.name, ph, th);
-
-                // LIMB DARKENING: center of sphere bright, edges dim — looks round from EVERY angle
-                // This is view-independent (not tied to z-axis) so rotation doesn't create flat discs
-                const normalizedR = rd / body.r; // 0=center, 1=surface
-                // Interior particles dimmer, surface particles full brightness
-                const depthFade = 0.3 + 0.7 * normalizedR;
-                // Limb darkening: particles near the edge of the sphere silhouette are dimmer
-                // (simulates how real planets appear: bright center, darker limb)
-                const limbFactor = (b === 0) ? 1.0 : (0.65 + 0.35 * (1.0 - normalizedR * normalizedR * 0.3));
-                const shadeFactor = depthFade * limbFactor;
-
-                let intensity = BODY_INTENSITY[b];
-                colors[i3] = Math.max(0, c.r * intensity * shadeFactor);
-                colors[i3 + 1] = Math.max(0, c.g * intensity * shadeFactor);
-                colors[i3 + 2] = Math.max(0, c.b * intensity * shadeFactor);
-                idx++;
-            }
-            // Saturn ring tilt: 26.7 degrees from ecliptic
-            const SATURN_RING_TILT = 26.7 * Math.PI / 180;
-            const cosTilt = Math.cos(SATURN_RING_TILT);
-            const sinTilt = Math.sin(SATURN_RING_TILT);
             for (let p = 0; p < ringN; p++) {
-                const i3 = idx * 3;
+                const i3 = bIdx * 3;
                 const ra = Math.random() * Math.PI * 2;
-                let rr = body.r * 1.3 + Math.random() * body.r * 1.25;
-                // Cassini Division
-                if (rr > body.r * 1.85 && rr < body.r * 2.0 && Math.random() > 0.05) rr += 0.15 * body.r;
-                // Encke Gap
-                else if (rr > body.r * 2.3 && rr < body.r * 2.38 && Math.random() > 0.1) rr -= 0.08 * body.r;
-                // Generate flat ring, then tilt
+                let rr = Math.sqrt(rMinSq + Math.random() * (rMaxSq - rMinSq));
+                // Cassini Division & Encke Gap
+                if (rr > body.r * 1.85 && rr < body.r * 2.00 && Math.random() > 0.04) rr += 0.16 * body.r;
+                else if (rr > body.r * 2.30 && rr < body.r * 2.38 && Math.random() > 0.08) rr -= 0.08 * body.r;
+
                 const flatX = Math.cos(ra) * rr;
-                const flatY = (Math.random() - 0.5) * 0.8;
+                const flatY = (Math.random() - 0.5) * 0.28;
                 const flatZ = Math.sin(ra) * rr;
-                // Store FLAT coordinates in localOffsets (for correct tilted rotation)
-                localOffsets[i3] = flatX; localOffsets[i3 + 1] = flatY; localOffsets[i3 + 2] = flatZ;
-                // Apply tilt for initial basePositions (rotate around X axis)
-                const tiltedY = flatY * cosTilt - flatZ * sinTilt;
-                const tiltedZ = flatY * sinTilt + flatZ * cosTilt;
-                basePositions[i3] = ox + flatX; basePositions[i3 + 1] = oy + tiltedY; basePositions[i3 + 2] = oz + tiltedZ;
-                particleBodyId[idx] = -5; // Special ID for Saturn's rings
-                const c = new THREE.Color(body.ringClrs[Math.floor(Math.random() * body.ringClrs.length)]);
-                colors[i3] = c.r * 1.2; colors[i3 + 1] = c.g * 1.2; colors[i3 + 2] = c.b * 1.2;
-                idx++;
-            }
-        } else {
-            for (let p = 0; p < budget; p++) {
-                const i3 = idx * 3;
-                // Volumetric sphere: 75% shell + 25% interior for true 3D sphere shape
-                const { lx, ly, lz, rd, ph, th } = randomInSphere(body.r, 0.75);
-                localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-                basePositions[i3] = ox + lx; basePositions[i3 + 1] = oy + ly; basePositions[i3 + 2] = oz + lz;
-                particleBodyId[idx] = b;
-                const c = new THREE.Color(body.clrs[Math.floor(Math.random() * body.clrs.length)]);
+                bodyLocalOffsets[i3] = flatX; bodyLocalOffsets[i3 + 1] = flatY; bodyLocalOffsets[i3 + 2] = flatZ;
+                bodyLocalNormals[i3] = 0; bodyLocalNormals[i3 + 1] = 0; bodyLocalNormals[i3 + 2] = 0;
+                bodyNormals[i3] = 0; bodyNormals[i3 + 1] = 0; bodyNormals[i3 + 2] = 0;
+                bodyBaseAngles[bIdx] = ra;
+                bodyBaseRadii[bIdx] = rr;
 
-                applyRealisticPlanetColor(c, body.name, ph, th);
+                bodyPositions[i3] = ox + flatX;
+                bodyPositions[i3 + 1] = oy + (flatY * SATURN_TILT_COS - flatZ * SATURN_TILT_SIN);
+                bodyPositions[i3 + 2] = oz + (flatY * SATURN_TILT_SIN + flatZ * SATURN_TILT_COS);
+                bodyIds[bIdx] = -5;
 
-                // LIMB DARKENING: center bright, edges dim — round from EVERY angle
-                const normalizedR = rd / body.r;
-                const depthFade = 0.3 + 0.7 * normalizedR;
-                const limbFactor = (b === 0) ? 1.0 : (0.65 + 0.35 * (1.0 - normalizedR * normalizedR * 0.3));
-                const shadeFactor = depthFade * limbFactor;
-
-                let intensity = BODY_INTENSITY[b];
-                colors[i3] = Math.max(0, c.r * intensity * shadeFactor);
-                colors[i3 + 1] = Math.max(0, c.g * intensity * shadeFactor);
-                colors[i3 + 2] = Math.max(0, c.b * intensity * shadeFactor);
-                idx++;
+                const ratio = (rr - rMin) / (rMax - rMin);
+                const bandTone = ratio < 0.25 ? 0.78 : (ratio < 0.58 ? 0.98 : 0.86);
+                tempColor.setHex(body.ringClrs[Math.floor(Math.random() * body.ringClrs.length)]);
+                bodyColors[i3] = Math.min(0.86, tempColor.r * bandTone);
+                bodyColors[i3 + 1] = Math.min(0.82, tempColor.g * bandTone);
+                bodyColors[i3 + 2] = Math.min(0.70, tempColor.b * bandTone);
+                bodySizes[bIdx] = ringSize;
+                bIdx++;
             }
         }
-        bodyRanges.push({ start: startIdx, end: idx, bodyIdx: b });
     }
 
-    // === ALL MOONS — data-driven generation ===
-    // Each moon stores ONLY sphere-local offset in localOffsets (NOT orbit position!)
-    // This ensures proper 3D spherical shape from every viewing angle.
+    // All 33 solar system moons — crisp Fibonacci spheres, locked size & shape
     for (const moon of SOLAR_SYSTEM_MOONS) {
         const parentBody = BODIES[moon.parentIdx];
         const parentAngle = orbitAngles[moon.parentIdx];
         const parentX = Math.cos(parentAngle) * parentBody.orbitR;
-        const parentZ = Math.sin(parentAngle) * parentBody.orbitR;
         const parentY = Math.sin(parentAngle) * parentBody.orbitR * Math.sin(parentBody.inc || 0);
-        const moonAngle = moonOrbitAnglesMap[moon.bodyId];
-        const moonCX = Math.cos(moonAngle) * moon.orbitR;
-        const moonCZ = Math.sin(moonAngle) * moon.orbitR;
+        const parentZ = Math.sin(parentAngle) * parentBody.orbitR;
+        const mAngle = moonOrbitAnglesMap[moon.bodyId];
+        const moonCX = Math.cos(mAngle) * moon.orbitR;
+        const moonCZ = Math.sin(mAngle) * moon.orbitR;
+        const mSize = sphereParticleSize(moon.r, moon.budget, 1.5);
 
-        for (let p = 0; p < moon.budget && idx < PARTICLE_COUNT; p++) {
-            const i3 = idx * 3;
-            // Volumetric sphere for proper 3D (65% surface, 35% interior)
-            const { lx, ly, lz, rd } = randomInSphere(moon.r, 0.65);
+        for (let p = 0; p < moon.budget && bIdx < BODY_CAPACITY; p++) {
+            const i3 = bIdx * 3;
+            const pt = fibonacciSpherePoint(p, moon.budget, moon.r);
+            bodyLocalOffsets[i3] = pt.lx; bodyLocalOffsets[i3 + 1] = pt.ly; bodyLocalOffsets[i3 + 2] = pt.lz;
+            bodyLocalNormals[i3] = pt.nx; bodyLocalNormals[i3 + 1] = pt.ny; bodyLocalNormals[i3 + 2] = pt.nz;
+            bodyNormals[i3] = pt.nx; bodyNormals[i3 + 1] = pt.ny; bodyNormals[i3 + 2] = pt.nz;
+            bodyPositions[i3] = parentX + moonCX + pt.lx;
+            bodyPositions[i3 + 1] = parentY + pt.ly;
+            bodyPositions[i3 + 2] = parentZ + moonCZ + pt.lz;
+            bodyIds[bIdx] = moon.bodyId;
 
-            // CRITICAL: localOffsets = sphere offset ONLY (not moon orbit position!)
-            localOffsets[i3] = lx;
-            localOffsets[i3 + 1] = ly;
-            localOffsets[i3 + 2] = lz;
-
-            // basePositions = parent planet pos + moon orbit pos + sphere offset
-            basePositions[i3] = parentX + moonCX + lx;
-            basePositions[i3 + 1] = parentY + ly;
-            basePositions[i3 + 2] = parentZ + moonCZ + lz;
-
-            particleBodyId[idx] = moon.bodyId;
-
-            // Color with surface detail
-            const c = new THREE.Color(moon.colors[Math.floor(Math.random() * moon.colors.length)]);
-            const craterNoise = (Math.random() > 0.87) ? -0.2 : (Math.random() - 0.5) * 0.08;
-            const fineDetail = (Math.random() - 0.5) * 0.05;
-            c.r = Math.max(0, Math.min(1, c.r + craterNoise + fineDetail));
-            c.g = Math.max(0, Math.min(1, c.g + craterNoise + fineDetail));
-            c.b = Math.max(0, Math.min(1, c.b + craterNoise + fineDetail));
-            // LIMB DARKENING for moon — round from every angle, no hemisphere bias
-            const moonNormR = rd / moon.r;
-            const moonDepth = 0.35 + 0.65 * moonNormR;
-            const moonLimb = 0.7 + 0.3 * (1.0 - moonNormR * moonNormR * 0.3);
-            const moonShade = moonDepth * moonLimb;
-            colors[i3] = c.r * moon.intensity * 0.95 * moonShade;
-            colors[i3 + 1] = c.g * moon.intensity * 0.95 * moonShade;
-            colors[i3 + 2] = c.b * moon.intensity * 0.95 * moonShade;
-            idx++;
+            tempColor.setHex(moon.colors[Math.floor(Math.random() * moon.colors.length)]);
+            const craterNoise = Math.random() > 0.87 ? -0.14 : (Math.random() - 0.5) * 0.06;
+            bodyColors[i3] = Math.max(0.05, Math.min(0.86, tempColor.r + craterNoise));
+            bodyColors[i3 + 1] = Math.max(0.05, Math.min(0.86, tempColor.g + craterNoise));
+            bodyColors[i3 + 2] = Math.max(0.05, Math.min(0.86, tempColor.b + craterNoise));
+            bodySizes[bIdx] = mSize;
+            bIdx++;
         }
     }
+    activeBodyCount = bIdx;
 
-    // --- MAIN Asteroid Belt (between Mars r=115 and Jupiter r=190) ---
-    // Band at r=140-170 — clear gap from Mars max reach and Jupiter min reach
-    for (let p = 0; p < ASTEROID_BUDGET; p++) {
-        const i3 = idx * 3;
+    // Glow Layer: Asteroid Belt, Kuiper Belt, Deep-space asteroids, Wandering Stars, Starfield
+    let gIdx = 0;
+
+    for (let p = 0; p < ASTEROID_BUDGET && gIdx < GLOW_CAPACITY; p++) {
+        const i3 = gIdx * 3;
         const a = Math.random() * Math.PI * 2;
-        const r = 140 + Math.random() * 30; // 140-170 range (safely between Mars and Jupiter)
-        const clump = Math.sin(a * 5) * 3 + Math.sin(a * 11) * 1.5; // denser clumping
-        const spread = (Math.random() > 0.85) ? 4.0 : 1.5;
+        const r = 140 + Math.random() * 30;
+        const clump = Math.sin(a * 5) * 3 + Math.sin(a * 11) * 1.5;
+        const spread = Math.random() > 0.85 ? 4.0 : 1.5;
         const lx = Math.cos(a) * (r + clump) + (Math.random() - 0.5) * spread;
         const ly = (Math.random() - 0.5) * 5.0;
         const lz = Math.sin(a) * (r + clump) + (Math.random() - 0.5) * spread;
-        localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-        basePositions[i3] = lx; basePositions[i3 + 1] = ly; basePositions[i3 + 2] = lz;
-        particleBodyId[idx] = -2;
+        glowLocalOffsets[i3] = lx; glowLocalOffsets[i3 + 1] = ly; glowLocalOffsets[i3 + 2] = lz;
+        glowPositions[i3] = lx; glowPositions[i3 + 1] = ly; glowPositions[i3 + 2] = lz;
+        glowBaseAngles[gIdx] = Math.atan2(lz, lx);
+        glowBaseRadii[gIdx] = Math.hypot(lx, lz);
+        glowIds[gIdx] = -2;
+        glowKinds[gIdx] = 0;
+        glowPhases[gIdx] = Math.random() * Math.PI * 20;
+
         const type = Math.random();
         let cr, cg, cb;
-        if (type < 0.3) { cr = 0.8 + Math.random() * 0.2; cg = 0.4 + Math.random() * 0.2; cb = 0.1 + Math.random() * 0.1; }
-        else if (type < 0.6) { cr = 0.9 + Math.random() * 0.1; cg = 0.7 + Math.random() * 0.2; cb = 0.2 + Math.random() * 0.2; }
-        else if (type < 0.8) { cr = 0.6 + Math.random() * 0.2; cg = 0.4 + Math.random() * 0.2; cb = 0.2 + Math.random() * 0.1; }
-        else { const g = 0.5 + Math.random() * 0.3; cr = g + 0.1; cg = g; cb = g - 0.1; }
-        colors[i3] = cr * 3.5; colors[i3 + 1] = cg * 3.5; colors[i3 + 2] = cb * 3.5; // Bright asteroid belt
-        sizes[idx] = Math.random() > 0.92 ? 2.5 + Math.random() * 2.0 : 0.8 + Math.random() * 0.7;
-        idx++;
+        if (type < 0.3) { cr = 0.72; cg = 0.44; cb = 0.22; }
+        else if (type < 0.6) { cr = 0.78; cg = 0.64; cb = 0.34; }
+        else if (type < 0.8) { cr = 0.56; cg = 0.42; cb = 0.28; }
+        else { const g = 0.52 + Math.random() * 0.2; cr = g; cg = g * 0.96; cb = g * 0.9; }
+        glowColors[i3] = cr * 0.82; glowColors[i3 + 1] = cg * 0.82; glowColors[i3 + 2] = cb * 0.82;
+        glowSizes[gIdx] = Math.random() > 0.9 ? 2.1 : 1.1;
+        gIdx++;
     }
 
-    // --- KUIPER BELT (beyond Neptune r=395) ---
-    for (let p = 0; p < KUIPER_BUDGET; p++) {
-        const i3 = idx * 3;
+    for (let p = 0; p < KUIPER_BUDGET && gIdx < GLOW_CAPACITY; p++) {
+        const i3 = gIdx * 3;
         const a = Math.random() * Math.PI * 2;
-        const r = 420 + Math.random() * 100; // 420–520 range — wider band, closer start
+        const r = 420 + Math.random() * 100;
         const clump = Math.sin(a * 3) * 4;
-        const spread = (Math.random() > 0.75) ? 8.0 : 3.5;
+        const spread = Math.random() > 0.75 ? 8.0 : 3.5;
         const lx = Math.cos(a) * (r + clump) + (Math.random() - 0.5) * spread;
-        const ly = (Math.random() - 0.5) * 10.0; // thicker plane for visibility
+        const ly = (Math.random() - 0.5) * 10.0;
         const lz = Math.sin(a) * (r + clump) + (Math.random() - 0.5) * spread;
-        localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-        basePositions[i3] = lx; basePositions[i3 + 1] = ly; basePositions[i3 + 2] = lz;
-        particleBodyId[idx] = -3; // -3 = Kuiper belt object
-        // Kuiper belt objects are icy – blue-grey, white, light cyan
+        glowLocalOffsets[i3] = lx; glowLocalOffsets[i3 + 1] = ly; glowLocalOffsets[i3 + 2] = lz;
+        glowPositions[i3] = lx; glowPositions[i3 + 1] = ly; glowPositions[i3 + 2] = lz;
+        glowBaseAngles[gIdx] = Math.atan2(lz, lx);
+        glowBaseRadii[gIdx] = Math.hypot(lx, lz);
+        glowIds[gIdx] = -3;
+        glowKinds[gIdx] = 0;
+        glowPhases[gIdx] = Math.random() * Math.PI * 20;
+
         const kt = Math.random();
         let cr, cg, cb;
-        if (kt < 0.4) { cr = 0.6 + Math.random() * 0.3; cg = 0.7 + Math.random() * 0.3; cb = 0.9 + Math.random() * 0.1; } // icy blue
-        else if (kt < 0.7) { cr = 0.7 + Math.random() * 0.2; cg = 0.75 + Math.random() * 0.2; cb = 0.8 + Math.random() * 0.2; } // grey-white
-        else if (kt < 0.88) { cr = 0.5 + Math.random() * 0.3; cg = 0.8 + Math.random() * 0.2; cb = 0.9 + Math.random() * 0.1; } // cyan-ice
-        else { cr = 0.9 + Math.random() * 0.1; cg = 0.9 + Math.random() * 0.1; cb = 1.0; } // pure white (Pluto-like)
-        colors[i3] = cr * 27.0; colors[i3 + 1] = cg * 27.0; colors[i3 + 2] = cb * 27.0; // Ultra bright Kuiper belt (3x boost)
-        sizes[idx] = Math.random() > 0.80 ? 4.0 + Math.random() * 3.5 : 2.2 + Math.random() * 1.8;
-        idx++;
+        if (kt < 0.4) { cr = 0.52; cg = 0.66; cb = 0.85; }
+        else if (kt < 0.7) { cr = 0.62; cg = 0.68; cb = 0.76; }
+        else if (kt < 0.88) { cr = 0.48; cg = 0.76; cb = 0.86; }
+        else { cr = 0.78; cg = 0.82; cb = 0.88; }
+        glowColors[i3] = cr * 0.78; glowColors[i3 + 1] = cg * 0.78; glowColors[i3 + 2] = cb * 0.78;
+        glowSizes[gIdx] = Math.random() > 0.84 ? 2.4 : 1.3;
+        gIdx++;
     }
 
-    // --- DEEP SPACE ASTEROIDS (far outside the solar system, among the stars) ---
-    for (let p = 0; p < SCATTERED_BUDGET; p++) {
-        const i3 = idx * 3;
-        // Placed deep in space beyond the solar system (radius 520–850)
-        // Mixed at all angles, inclinations — fully 3D scatter like a real starfield
+    for (let p = 0; p < SCATTERED_BUDGET && gIdx < GLOW_CAPACITY; p++) {
+        const i3 = gIdx * 3;
         const dist = 520 + Math.random() * 330;
         const a = Math.random() * Math.PI * 2;
-        const elev = (Math.random() - 0.5) * Math.PI; // full 3D sphere
+        const elev = (Math.random() - 0.5) * Math.PI;
         const lx = dist * Math.cos(elev) * Math.cos(a);
         const ly = dist * Math.sin(elev);
         const lz = dist * Math.cos(elev) * Math.sin(a);
-        localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-        basePositions[i3] = lx; basePositions[i3 + 1] = ly; basePositions[i3 + 2] = lz;
-        particleBodyId[idx] = -2;
-        // Bright glowing colors — visible like stars in deep space
-        // Rocky orange, reddish, golden, icy-blue, metallic white
+        glowLocalOffsets[i3] = lx; glowLocalOffsets[i3 + 1] = ly; glowLocalOffsets[i3 + 2] = lz;
+        glowPositions[i3] = lx; glowPositions[i3 + 1] = ly; glowPositions[i3 + 2] = lz;
+        glowBaseAngles[gIdx] = Math.atan2(lz, lx);
+        glowBaseRadii[gIdx] = Math.hypot(lx, lz);
+        glowIds[gIdx] = -2;
+        glowKinds[gIdx] = 0;
+        glowPhases[gIdx] = Math.random() * Math.PI * 20;
+
         const rt = Math.random();
         let cr, cg, cb;
-        if (rt < 0.2) { cr = 1.0; cg = 0.55 + Math.random() * 0.25; cb = 0.1 + Math.random() * 0.15; } // orange-red molten rock
-        else if (rt < 0.4) { cr = 1.0; cg = 0.8 + Math.random() * 0.2; cb = 0.3 + Math.random() * 0.2; } // bright gold / iron
-        else if (rt < 0.6) { cr = 0.6 + Math.random() * 0.3; cg = 0.75 + Math.random() * 0.2; cb = 1.0; } // icy blue comet
-        else if (rt < 0.75) { cr = 1.0; cg = 1.0; cb = 0.8 + Math.random() * 0.2; } // bright white (metallic)
-        else if (rt < 0.88) { cr = 0.9 + Math.random() * 0.1; cg = 0.4 + Math.random() * 0.2; cb = 0.2 + Math.random() * 0.15; } // red dwarf rocky
-        else { const g = 0.7 + Math.random() * 0.3; cr = g; cg = g; cb = g; } // silver-grey
-        // Bright enough to be visible with natural colors
-        const brightness = 0.3 + Math.random() * 0.4; // Very faint deep-space objects
-        colors[i3] = cr * brightness; colors[i3 + 1] = cg * brightness; colors[i3 + 2] = cb * brightness;
-        // Varied sizes — some are large enough to look like small glowing bodies
-        sizes[idx] = Math.random() > 0.88 ? 2.5 + Math.random() * 3.5 : 1.2 + Math.random() * 1.3;
-        idx++;
+        if (rt < 0.25) { cr = 0.85; cg = 0.52; cb = 0.2; }
+        else if (rt < 0.5) { cr = 0.85; cg = 0.74; cb = 0.34; }
+        else if (rt < 0.75) { cr = 0.58; cg = 0.76; cb = 0.92; }
+        else { const g = 0.65 + Math.random() * 0.2; cr = g; cg = g; cb = g; }
+        const brightness = 0.42 + Math.random() * 0.36;
+        glowColors[i3] = cr * brightness; glowColors[i3 + 1] = cg * brightness; glowColors[i3 + 2] = cb * brightness;
+        glowSizes[gIdx] = Math.random() > 0.86 ? 2.2 : 1.2;
+        gIdx++;
     }
 
-    // --- Orbit Path Lines ---
-    const PER_ORBIT = Math.floor(ORBIT_LINE_BUDGET / 8);
-    for (let o = 0; o < 8; o++) {
-        const oR = BODIES[o + 1].orbitR;
-        for (let p = 0; p < PER_ORBIT; p++) {
-            if (idx >= PARTICLE_COUNT) break;
-            const i3 = idx * 3;
-            const a = (p / PER_ORBIT) * Math.PI * 2 + Math.random() * 0.01;
-            const lx = Math.cos(a) * oR;
-            const ly = (Math.random() - 0.5) * 0.2;
-            const lz = Math.sin(a) * oR;
-            localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-            basePositions[i3] = lx; basePositions[i3 + 1] = ly; basePositions[i3 + 2] = lz;
-            particleBodyId[idx] = -1;
-            colors[i3] = 0.20; colors[i3 + 1] = 0.30; colors[i3 + 2] = 0.65; // Visible blue orbit lines
-            sizes[idx] = 1.2; // Slightly larger to stand out from belt
-            idx++;
-        }
-    }
-
-    // --- Wandering Stars (bright stars orbiting through the solar system) ---
-    const WANDERING_STAR_COUNT = 60;
-    for (let w = 0; w < WANDERING_STAR_COUNT && idx < PARTICLE_COUNT; w++) {
-        const i3 = idx * 3;
-        // Place at various orbital radii throughout the solar system
-        const orbitR = 80 + Math.random() * 420; // Between Mercury and beyond Neptune
+    for (let w = 0; w < WANDERING_STAR_COUNT && gIdx < GLOW_CAPACITY; w++) {
+        const i3 = gIdx * 3;
+        const orbitR = 80 + Math.random() * 420;
         const angle = Math.random() * Math.PI * 2;
-        const inclination = (Math.random() - 0.5) * 0.6; // Slight vertical spread
+        const inclination = (Math.random() - 0.5) * 0.6;
         const lx = Math.cos(angle) * orbitR;
         const ly = Math.sin(inclination) * orbitR * 0.15;
         const lz = Math.sin(angle) * orbitR;
-        localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-        basePositions[i3] = lx; basePositions[i3 + 1] = ly; basePositions[i3 + 2] = lz;
-        particleBodyId[idx] = -42; // Wandering star ID
+        glowLocalOffsets[i3] = lx; glowLocalOffsets[i3 + 1] = ly; glowLocalOffsets[i3 + 2] = lz;
+        glowPositions[i3] = lx; glowPositions[i3 + 1] = ly; glowPositions[i3 + 2] = lz;
+        glowBaseAngles[gIdx] = angle;
+        glowBaseRadii[gIdx] = orbitR;
+        glowIds[gIdx] = -42;
+        glowKinds[gIdx] = 2;
+        glowPhases[gIdx] = Math.random() * Math.PI * 20;
 
-        // Bright, colorful wandering stars
         const t = Math.random();
         let cr, cg, cb;
-        if (t < 0.3) { cr = 1.0; cg = 1.0; cb = 1.0; }         // Brilliant white
-        else if (t < 0.5) { cr = 0.7; cg = 0.85; cb = 1.0; }    // Icy blue
-        else if (t < 0.65) { cr = 1.0; cg = 0.9; cb = 0.5; }    // Golden
-        else if (t < 0.8) { cr = 1.0; cg = 0.5; cb = 0.2; }     // Fiery orange
-        else if (t < 0.9) { cr = 0.9; cg = 0.3; cb = 0.9; }     // Violet
-        else { cr = 0.4; cg = 0.7; cb = 1.0; }                   // Deep blue
-        const brightness = 6.0 + Math.random() * 5.0; // Very bright
-        colors[i3] = cr * brightness; colors[i3 + 1] = cg * brightness; colors[i3 + 2] = cb * brightness;
-        sizes[idx] = 4.0 + Math.random() * 5.0; // Large and prominent
-        idx++;
+        if (t < 0.3) { cr = 1.0; cg = 1.0; cb = 1.0; }
+        else if (t < 0.5) { cr = 0.7; cg = 0.85; cb = 1.0; }
+        else if (t < 0.68) { cr = 1.0; cg = 0.88; cb = 0.5; }
+        else if (t < 0.84) { cr = 1.0; cg = 0.55; cb = 0.24; }
+        else { cr = 0.86; cg = 0.44; cb = 1.0; }
+        glowColors[i3] = cr * 1.15; glowColors[i3 + 1] = cg * 1.15; glowColors[i3 + 2] = cb * 1.15;
+        glowSizes[gIdx] = 4.0 + Math.random() * 2.2;
+        gIdx++;
     }
 
-    // --- Background Stars - Realistic Star Field ---
-    // Layer 1: Massive bright stars (very few, very prominent)
-    const MEGA_STAR_COUNT = 120;
-    // Layer 2: Bright visible stars (with color variety like real night sky)
-    const BRIGHT_STAR_COUNT = 1200;
-    // Layer 3: Medium stars (many, visible)
-    const MEDIUM_STAR_COUNT = 3500;
-    // Layer 4: Dim background star dust (fills the sky like Milky Way)
-    // Rest of the budget
+    activeGlowCount = populateBackgroundStars(gIdx, 530, 720, 0);
 
-    let starIdx = 0;
-    while (idx < PARTICLE_COUNT) {
-        const i3 = idx * 3;
-
-        let isMega = starIdx < MEGA_STAR_COUNT;
-        let isBright = !isMega && starIdx < (MEGA_STAR_COUNT + BRIGHT_STAR_COUNT);
-        let isMedium = !isMega && !isBright && starIdx < (MEGA_STAR_COUNT + BRIGHT_STAR_COUNT + MEDIUM_STAR_COUNT);
-
-        let sr;
-        if (isMega) {
-            sr = 530 + Math.random() * 300;
-        } else if (isBright) {
-            sr = 530 + Math.random() * 400;
-        } else if (isMedium) {
-            sr = 530 + Math.random() * 500;
-        } else {
-            sr = 530 + Math.random() * 700; // Fill the sky deeply
-        }
-
-        const st = Math.random() * Math.PI * 2;
-        const sp = Math.random() * Math.PI;
-        const lx = sr * Math.sin(sp) * Math.cos(st);
-        const ly = sr * Math.sin(sp) * Math.sin(st);
-        const lz = sr * Math.cos(sp);
-        localOffsets[i3] = lx; localOffsets[i3 + 1] = ly; localOffsets[i3 + 2] = lz;
-        basePositions[i3] = lx; basePositions[i3 + 1] = ly; basePositions[i3 + 2] = lz;
-
-        if (isMega) {
-            // Mega stars - bright white/blue with huge glow
-            particleBodyId[idx] = -4;
-            const t = Math.random();
-            let cr, cg, cb;
-            if (t < 0.4) { cr = 1.0; cg = 1.0; cb = 1.0; } // pure white
-            else if (t < 0.6) { cr = 0.8; cg = 0.9; cb = 1.0; } // blue-white
-            else if (t < 0.8) { cr = 1.0; cg = 0.95; cb = 0.7; } // warm white
-            else { cr = 1.0; cg = 0.6; cb = 0.3; } // orange giant
-            colors[i3] = cr * 9.0; colors[i3 + 1] = cg * 9.0; colors[i3 + 2] = cb * 9.0;
-            sizes[idx] = 8.0 + Math.random() * 5.0;
-        } else if (isBright) {
-            // Bright stars - various real star colors
-            particleBodyId[idx] = -4;
-            const t = Math.random();
-            let cr, cg, cb;
-            if (t < 0.25) { cr = 1.0; cg = 1.0; cb = 1.0; }       // White (A-type)
-            else if (t < 0.45) { cr = 0.7; cg = 0.8; cb = 1.0; }   // Blue-white (B-type)
-            else if (t < 0.60) { cr = 1.0; cg = 0.95; cb = 0.8; }   // Yellow-white (F-type)
-            else if (t < 0.75) { cr = 1.0; cg = 0.85; cb = 0.5; }   // Yellow (G-type, like Sun)
-            else if (t < 0.85) { cr = 1.0; cg = 0.7; cb = 0.4; }    // Orange (K-type)
-            else if (t < 0.95) { cr = 1.0; cg = 0.4; cb = 0.3; }    // Red (M-type)
-            else { cr = 0.5; cg = 0.6; cb = 1.0; }                   // Deep blue (O-type)
-            colors[i3] = cr * 7.0; colors[i3 + 1] = cg * 7.0; colors[i3 + 2] = cb * 7.0;
-            sizes[idx] = 4.5 + Math.random() * 3.5;
-        } else if (isMedium) {
-            // Medium stars - clearly visible points
-            particleBodyId[idx] = -4;
-            const t = Math.random();
-            let cr, cg, cb;
-            if (t < 0.5) { cr = 1.0; cg = 1.0; cb = 1.0; }
-            else if (t < 0.7) { cr = 0.8; cg = 0.9; cb = 1.0; }
-            else if (t < 0.85) { cr = 1.0; cg = 0.9; cb = 0.7; }
-            else { cr = 1.0; cg = 0.6; cb = 0.4; }
-            colors[i3] = cr * 4.5; colors[i3 + 1] = cg * 4.5; colors[i3 + 2] = cb * 4.5;
-            sizes[idx] = 3.0 + Math.random() * 2.0;
-        } else {
-            // Background star dust - tiny but visible, fills the sky
-            particleBodyId[idx] = -1;
-            const brightness = 1.2 + Math.random() * 1.5;
-            const tint = Math.random();
-            if (tint < 0.6) {
-                colors[i3] = brightness; colors[i3 + 1] = brightness; colors[i3 + 2] = brightness;
-            } else if (tint < 0.8) {
-                colors[i3] = brightness * 0.8; colors[i3 + 1] = brightness * 0.85; colors[i3 + 2] = brightness;
-            } else {
-                colors[i3] = brightness; colors[i3 + 1] = brightness * 0.9; colors[i3 + 2] = brightness * 0.8;
-            }
-            sizes[idx] = 1.5 + Math.random() * 2.0;
-        }
-
-        idx++;
-        starIdx++;
-    }
-
-    // Store base colors for zoom-based brightness boost
-    baseColors.set(colors);
-
-    // INSTANT planet formation — copy base positions directly so planets appear immediately
-    positions.set(basePositions);
-
-    geometry.attributes.position.needsUpdate = true;
-    geometry.attributes.color.needsUpdate = true;
-    geometry.attributes.size.needsUpdate = true;
-    document.getElementById('planet-name').innerText = "Solar System";
+    orbitLinesGroup.visible = true;
+    moonOrbitLinesGroup.visible = false;
     isSolarSystemView = true;
+    uploadAllAttributes();
+    setTitleTheme('Solar System', '#ffaa44', 'Drag to rotate · Scroll to zoom · Double-click a planet');
 }
 
 // --- 6. GENERATE INDIVIDUAL PLANET VIEW ---
 function generatePlanetView(view) {
     isSolarSystemView = false;
-    bodyRanges = [];
     currentPlanetViewMoons = [];
     planetViewMoonAngles = [];
 
     const moons = view.moons || [];
     const totalMoonParticles = moons.reduce((sum, m) => sum + m.particles, 0);
-    const STAR_PARTICLES = Math.floor(PARTICLE_COUNT * 0.15); // Less stars, more for planet detail
-    const AVAILABLE_FOR_BODIES = PARTICLE_COUNT - STAR_PARTICLES;
-    const PLANET_PARTICLES = AVAILABLE_FOR_BODIES - totalMoonParticles;
+    const starParticles = Math.floor(PARTICLE_COUNT * 0.15);
+    const availableForBodies = Math.min(BODY_CAPACITY, PARTICLE_COUNT - starParticles);
+    const planetParticles = availableForBodies - totalMoonParticles;
+    const planetEnd = view.hasRings ? Math.floor(planetParticles * 0.55) : planetParticles;
+    const isSun = view.name === 'Sun';
+    const tempColor = new THREE.Color();
 
-    let idx = 0;
+    let bIdx = 0;
 
-    // --- Generate planet sphere ---
-    const planetEnd = view.hasRings ? Math.floor(PLANET_PARTICLES * 0.55) : PLANET_PARTICLES;
-    for (let i = 0; i < planetEnd && idx < PARTICLE_COUNT; i++) {
-        const i3 = idx * 3;
-        particleBodyId[idx] = -1;
-
-        const total = planetEnd;
-        const phi = Math.acos(-1 + (2 * i) / total);
-        const theta = Math.sqrt(total * Math.PI) * phi;
-
-        const x = view.radius * Math.cos(theta) * Math.sin(phi);
-        const y = view.radius * Math.sin(theta) * Math.sin(phi);
-        const z = view.radius * Math.cos(phi);
-
-        const noise = 1 + (Math.random() - 0.5) * 0.03;
-        basePositions[i3] = x * noise;
-        basePositions[i3 + 1] = y * noise;
-        basePositions[i3 + 2] = z * noise;
-        localOffsets[i3] = x * noise;
-        localOffsets[i3 + 1] = y * noise;
-        localOffsets[i3 + 2] = z * noise;
-
-        let pColor = new THREE.Color(view.main);
-        if (view.second) {
-            const mix = Math.sin(y * 0.2) * 0.5 + 0.5 + (Math.random() * 0.2);
-            pColor.lerp(new THREE.Color(view.second), mix);
+    // Planet sphere — exact Fibonacci sphere, constant world-space particle size
+    const planetSize = sphereParticleSize(view.radius, planetEnd, 1.5);
+    for (let i = 0; i < planetEnd && bIdx < BODY_CAPACITY; i++) {
+        const i3 = bIdx * 3;
+        const pt = fibonacciSpherePoint(i, planetEnd, view.radius);
+        bodyLocalOffsets[i3] = pt.lx; bodyLocalOffsets[i3 + 1] = pt.ly; bodyLocalOffsets[i3 + 2] = pt.lz;
+        bodyPositions[i3] = pt.lx; bodyPositions[i3 + 1] = pt.ly; bodyPositions[i3 + 2] = pt.lz;
+        if (isSun) {
+            bodyLocalNormals[i3] = 0; bodyLocalNormals[i3 + 1] = 0; bodyLocalNormals[i3 + 2] = 0;
+            bodyNormals[i3] = 0; bodyNormals[i3 + 1] = 0; bodyNormals[i3 + 2] = 0;
+        } else {
+            bodyLocalNormals[i3] = pt.nx; bodyLocalNormals[i3 + 1] = pt.ny; bodyLocalNormals[i3 + 2] = pt.nz;
+            bodyNormals[i3] = pt.nx; bodyNormals[i3 + 1] = pt.ny; bodyNormals[i3 + 2] = pt.nz;
         }
-        if (view.third) {
-            pColor.lerp(new THREE.Color(view.third), Math.random() * 0.3);
-        }
+        bodyIds[bIdx] = -1;
 
-        applyRealisticPlanetColor(pColor, view.name, phi, theta);
+        tempColor.setHex(view.main);
+        if (view.second) tempColor.lerp(new THREE.Color(view.second), Math.sin(pt.ly * 0.2) * 0.5 + 0.5);
+        if (view.third) tempColor.lerp(new THREE.Color(view.third), Math.random() * 0.25);
+        applyRealisticPlanetColor(tempColor, view.name, pt.ph, pt.th);
 
-        // Per-planet intensity — vivid bright for planet view
-        const planetNames = ["Sun","Mercury","Venus","Earth","Moon","Mars","Jupiter","Saturn","Uranus","Neptune"];
-        const planetIntensities = [1.4, 0.75, 0.65, 0.85, 1.25, 0.80, 0.75, 0.65, 0.75, 0.85];
-        const pIdx = planetNames.indexOf(view.name);
-        let intensity = pIdx >= 0 ? planetIntensities[pIdx] : 0.75;
-        // Limb darkening for planet view — consistent brightness at all angles
-        const distFromCenter = Math.sqrt(x*x + y*y + z*z) / view.radius;
-        const pvHemiShade = (view.name === "Sun") ? 1.0 : (0.55 + 0.45 * (1.0 - distFromCenter * distFromCenter * 0.25));
-        colors[i3] = Math.max(0, pColor.r * intensity * pvHemiShade);
-        colors[i3 + 1] = Math.max(0, pColor.g * intensity * pvHemiShade);
-        colors[i3 + 2] = Math.max(0, pColor.b * intensity * pvHemiShade);
-        sizes[idx] = 1.0;
-        idx++;
+        bodyColors[i3] = tempColor.r;
+        bodyColors[i3 + 1] = tempColor.g;
+        bodyColors[i3 + 2] = tempColor.b;
+        bodySizes[bIdx] = planetSize;
+        bIdx++;
     }
 
-    // --- Generate Saturn-like rings ---
+    // Saturn rings — uniform area, crisp Cassini & Encke gaps, exact 26.7° tilt
     if (view.hasRings) {
-        const ringCount = PLANET_PARTICLES - planetEnd;
-        const RING_TILT = 26.7 * Math.PI / 180; // Saturn's axial tilt
-        const cosTilt = Math.cos(RING_TILT);
-        const sinTilt = Math.sin(RING_TILT);
-        for (let i = 0; i < ringCount && idx < PARTICLE_COUNT; i++) {
-            const i3 = idx * 3;
-            particleBodyId[idx] = -1;
+        const ringCount = planetParticles - planetEnd;
+        const rMin = view.radius * 1.25;
+        const rMax = view.radius * 2.85;
+        const rMinSq = rMin * rMin;
+        const rMaxSq = rMax * rMax;
+        const ringArea = Math.PI * (rMaxSq - rMinSq);
+        const ringSize = Math.sqrt(ringArea / Math.max(1, ringCount)) * 1.32;
+
+        for (let i = 0; i < ringCount && bIdx < BODY_CAPACITY; i++) {
+            const i3 = bIdx * 3;
             const angle = Math.random() * Math.PI * 2;
-            let r = view.radius * 1.25 + Math.random() * view.radius * 1.6;
-            // Cassini Division gap
-            if (r > view.radius * 1.82 && r < view.radius * 1.98 && Math.random() > 0.04) r += 0.16 * view.radius;
-            // Encke Gap
-            else if (r > view.radius * 2.28 && r < view.radius * 2.36 && Math.random() > 0.08) r -= 0.08 * view.radius;
-            // Generate in flat plane then tilt
+            let r = Math.sqrt(rMinSq + Math.random() * (rMaxSq - rMinSq));
+            if (r > view.radius * 1.82 && r < view.radius * 1.98 && Math.random() > 0.03) r += 0.16 * view.radius;
+            else if (r > view.radius * 2.28 && r < view.radius * 2.36 && Math.random() > 0.06) r -= 0.08 * view.radius;
+
             const flatX = Math.cos(angle) * r;
-            const flatY = (Math.random() - 0.5) * 1.5;
+            const flatY = (Math.random() - 0.5) * 0.9;
             const flatZ = Math.sin(angle) * r;
-            // Apply tilt around X axis
-            const tiltedY = flatY * cosTilt - flatZ * sinTilt;
-            const tiltedZ = flatY * sinTilt + flatZ * cosTilt;
-            basePositions[i3] = flatX;
-            basePositions[i3 + 1] = tiltedY;
-            basePositions[i3 + 2] = tiltedZ;
-            localOffsets[i3] = flatX;
-            localOffsets[i3 + 1] = tiltedY;
-            localOffsets[i3 + 2] = tiltedZ;
-            // Bright ring colors — multiple ring bands with varying brightness
-            const ringDist = r / view.radius; // 1.25 to 2.85
-            const bandBright = (ringDist < 1.6) ? 1.2 : (ringDist < 2.1) ? 1.0 : 0.85; // B ring brightest, A ring medium, C ring dimmer
-            const baseRingClr = new THREE.Color(view.ringClr || 0xeedd88);
-            const variation = (Math.random() - 0.5) * 0.15;
-            baseRingClr.r = Math.min(1, baseRingClr.r + variation);
-            baseRingClr.g = Math.min(1, baseRingClr.g + variation * 0.8);
-            baseRingClr.b = Math.min(1, baseRingClr.b + variation * 0.5);
-            const ringIntensity = bandBright * (0.9 + Math.random() * 0.2);
-            colors[i3] = baseRingClr.r * ringIntensity;
-            colors[i3 + 1] = baseRingClr.g * ringIntensity;
-            colors[i3 + 2] = baseRingClr.b * ringIntensity;
-            sizes[idx] = 1.4 + Math.random() * 0.8;
-            idx++;
+            const tiltedY = flatY * SATURN_TILT_COS - flatZ * SATURN_TILT_SIN;
+            const tiltedZ = flatY * SATURN_TILT_SIN + flatZ * SATURN_TILT_COS;
+            bodyLocalOffsets[i3] = flatX; bodyLocalOffsets[i3 + 1] = tiltedY; bodyLocalOffsets[i3 + 2] = tiltedZ;
+            bodyPositions[i3] = flatX; bodyPositions[i3 + 1] = tiltedY; bodyPositions[i3 + 2] = tiltedZ;
+            bodyLocalNormals[i3] = 0; bodyLocalNormals[i3 + 1] = 0; bodyLocalNormals[i3 + 2] = 0;
+            bodyNormals[i3] = 0; bodyNormals[i3 + 1] = 0; bodyNormals[i3 + 2] = 0;
+            bodyIds[bIdx] = -1;
+
+            const ringDist = r / view.radius;
+            const bandBright = ringDist < 1.55 ? 0.78 : (ringDist < 2.0 ? 0.98 : 0.85);
+            const variation = (Math.random() - 0.5) * 0.08;
+            tempColor.setHex(view.ringClr || 0xdcc89f);
+            bodyColors[i3] = Math.max(0.25, Math.min(0.86, (tempColor.r + variation) * bandBright));
+            bodyColors[i3 + 1] = Math.max(0.22, Math.min(0.80, (tempColor.g + variation * 0.8) * bandBright));
+            bodyColors[i3 + 2] = Math.max(0.18, Math.min(0.66, (tempColor.b + variation * 0.5) * bandBright));
+            bodySizes[bIdx] = ringSize;
+            bIdx++;
         }
     }
 
-    // --- Generate orbiting moons ---
+    // Orbiting moons — crisp Fibonacci spheres, constant size & shape
     for (let m = 0; m < moons.length; m++) {
         const moon = moons[m];
-        const moonAngle = (Math.PI * 2 * m / moons.length) + Math.random() * 0.5; // Spread moons around orbit
+        const moonAngle = (Math.PI * 2 * m / moons.length) + Math.random() * 0.5;
         planetViewMoonAngles.push(moonAngle);
+        const moonStartIdx = bIdx;
+        const moonCX = Math.cos(moonAngle) * moon.orbitR;
+        const moonCZ = Math.sin(moonAngle) * moon.orbitR;
+        const mSize = sphereParticleSize(moon.r, moon.particles, 1.5);
+        const isEarthMoon = moon.name === 'Moon' && view.name === 'Earth';
 
-        const moonStartIdx = idx;
-        const moonCenterX = Math.cos(moonAngle) * moon.orbitR;
-        const moonCenterZ = Math.sin(moonAngle) * moon.orbitR;
+        for (let p = 0; p < moon.particles && bIdx < BODY_CAPACITY; p++) {
+            const i3 = bIdx * 3;
+            const pt = fibonacciSpherePoint(p, moon.particles, moon.r);
+            bodyLocalOffsets[i3] = pt.lx; bodyLocalOffsets[i3 + 1] = pt.ly; bodyLocalOffsets[i3 + 2] = pt.lz;
+            bodyLocalNormals[i3] = pt.nx; bodyLocalNormals[i3 + 1] = pt.ny; bodyLocalNormals[i3 + 2] = pt.nz;
+            bodyNormals[i3] = pt.nx; bodyNormals[i3 + 1] = pt.ny; bodyNormals[i3 + 2] = pt.nz;
+            bodyPositions[i3] = moonCX + pt.lx; bodyPositions[i3 + 1] = pt.ly; bodyPositions[i3 + 2] = moonCZ + pt.lz;
+            bodyIds[bIdx] = -50 - m;
 
-        for (let p = 0; p < moon.particles && idx < PARTICLE_COUNT; p++) {
-            const i3 = idx * 3;
-            const phi = Math.acos(-1 + (2 * p) / moon.particles);
-            const theta = Math.sqrt(moon.particles * Math.PI) * phi;
-            const n = 1 + (Math.random() - 0.5) * 0.05;
+            tempColor.setHex(moon.main);
+            if (moon.second) tempColor.lerp(new THREE.Color(moon.second), Math.random() * 0.5);
+            if (moon.third) tempColor.lerp(new THREE.Color(moon.third), Math.random() * 0.3);
 
-            const lx = moon.r * Math.cos(theta) * Math.sin(phi) * n;
-            const ly = moon.r * Math.sin(theta) * Math.sin(phi) * n;
-            const lz = moon.r * Math.cos(phi) * n;
-
-            // Store local offset relative to moon center
-            localOffsets[i3] = lx;
-            localOffsets[i3 + 1] = ly;
-            localOffsets[i3 + 2] = lz;
-
-            basePositions[i3] = moonCenterX + lx;
-            basePositions[i3 + 1] = ly;
-            basePositions[i3 + 2] = moonCenterZ + lz;
-
-            particleBodyId[idx] = -50 - m; // Unique moon ID for animation
-
-            // Moon coloring with surface detail
-            let mColor = new THREE.Color(moon.main);
-            if (moon.second) {
-                mColor.lerp(new THREE.Color(moon.second), Math.random() * 0.5);
-            }
-            if (moon.third) {
-                mColor.lerp(new THREE.Color(moon.third), Math.random() * 0.3);
-            }
-
-            // Apply research-based realistic Moon coloring for Earth's Moon
-            if (moon.name === "Moon" && view.name === "Earth") {
-                applyRealisticMoonColor(mColor, phi, theta, moon.r);
+            if (isEarthMoon) {
+                applyRealisticMoonColor(tempColor, pt.ph, pt.th);
             } else {
-                // Surface details for other moons
-                const lat = phi;
-                const craterDetail = (Math.random() > 0.85) ? -0.2 : (Math.random() - 0.5) * 0.08;
-                const fineDetail = (Math.random() - 0.5) * 0.06;
-                const totalDetail = craterDetail + fineDetail;
-                mColor.r = Math.max(0, Math.min(1, mColor.r + totalDetail));
-                mColor.g = Math.max(0, Math.min(1, mColor.g + totalDetail));
-                mColor.b = Math.max(0, Math.min(1, mColor.b + totalDetail));
+                const detail = (Math.random() > 0.85 ? -0.14 : (Math.random() - 0.5) * 0.06);
+                tempColor.r = Math.max(0.05, Math.min(0.86, tempColor.r + detail));
+                tempColor.g = Math.max(0.05, Math.min(0.86, tempColor.g + detail));
+                tempColor.b = Math.max(0.05, Math.min(0.86, tempColor.b + detail));
             }
-
-            // Limb darkening — round from all angles (Moon gets gentler darkening)
-            const mDistFromCenter = Math.sqrt(lx*lx + ly*ly + lz*lz) / moon.r;
-            const mHemiShade = (moon.name === "Moon" && view.name === "Earth") 
-                ? (0.65 + 0.35 * (1.0 - mDistFromCenter * mDistFromCenter * 0.2))
-                : (0.55 + 0.45 * (1.0 - mDistFromCenter * mDistFromCenter * 0.25));
-            // Earth's Moon gets higher intensity for detailed visibility
-            const intensity = (moon.name === "Moon" && view.name === "Earth") ? 1.35 : 0.85;
-            colors[i3] = mColor.r * intensity * mHemiShade;
-            colors[i3 + 1] = mColor.g * intensity * mHemiShade;
-            colors[i3 + 2] = mColor.b * intensity * mHemiShade;
-            // Moon particles slightly larger for detail visibility
-            sizes[idx] = (moon.name === "Moon" && view.name === "Earth") ? 1.3 : 1.0;
-            idx++;
+            bodyColors[i3] = tempColor.r;
+            bodyColors[i3 + 1] = tempColor.g;
+            bodyColors[i3 + 2] = tempColor.b;
+            bodySizes[bIdx] = mSize;
+            bIdx++;
         }
 
         currentPlanetViewMoons.push({
             startIdx: moonStartIdx,
-            endIdx: idx,
+            endIdx: bIdx,
             orbitR: moon.orbitR,
-            speed: moon.speed,
-            moonIdx: m
+            speed: moon.speed
         });
     }
+    activeBodyCount = bIdx;
 
-    // --- Generate moon orbit path lines ---
-    for (let m = 0; m < moons.length; m++) {
-        const orbitPts = Math.min(80, Math.floor((PARTICLE_COUNT - idx - STAR_PARTICLES) / Math.max(1, moons.length)));
-        if (orbitPts <= 0) break;
-        for (let p = 0; p < orbitPts && idx < PARTICLE_COUNT - STAR_PARTICLES; p++) {
-            const i3 = idx * 3;
-            const a = (p / orbitPts) * Math.PI * 2;
-            basePositions[i3] = Math.cos(a) * moons[m].orbitR;
-            basePositions[i3 + 1] = (Math.random() - 0.5) * 0.15;
-            basePositions[i3 + 2] = Math.sin(a) * moons[m].orbitR;
-            localOffsets[i3] = basePositions[i3];
-            localOffsets[i3 + 1] = basePositions[i3 + 1];
-            localOffsets[i3 + 2] = basePositions[i3 + 2];
-            particleBodyId[idx] = -1;
-            colors[i3] = 0.25; colors[i3 + 1] = 0.35; colors[i3 + 2] = 0.55;
-            sizes[idx] = 0.6;
-            idx++;
-        }
-    }
+    rebuildMoonOrbitLines(moons);
+    orbitLinesGroup.visible = false;
+    moonOrbitLinesGroup.visible = moons.length > 0;
+    moonOrbitLinesGroup.scale.setScalar(1.0);
 
-    // --- Background Stars & Deep-Space Asteroids (matching solar system quality) ---
-    // Calculate camera distance for this view so star sphere is always well-placed
     let viewCamZ = isMobile ? 180 : 150;
-    if (view.moons && view.moons.length > 0) {
-        const farthest = Math.max(...view.moons.map(m => m.orbitR + m.r));
+    if (moons.length > 0) {
+        const farthest = Math.max(...moons.map((m) => m.orbitR + m.r));
         viewCamZ = Math.max(viewCamZ, farthest * (isMobile ? 2.6 : 2.2));
     }
-    // Star placement scales with camera distance so stars always surround the view
     const starBaseR = Math.max(300, viewCamZ * 1.2);
-    const starMaxR = starBaseR + 400;
+    activeGlowCount = populateBackgroundStars(0, starBaseR, 420, Math.floor(starParticles * 0.08));
 
-    const remainingStarBudget = PARTICLE_COUNT - idx;
-    const ASTEROID_FRAC = 0.10; // 10% for scattered asteroids/debris
-    const MEGA_COUNT = Math.max(40, Math.floor(remainingStarBudget * 0.005));
-    const BRIGHT_COUNT = Math.max(250, Math.floor(remainingStarBudget * 0.04));
-    const MEDIUM_COUNT = Math.max(800, Math.floor(remainingStarBudget * 0.12));
-    const DEBRIS_COUNT = Math.floor(remainingStarBudget * ASTEROID_FRAC);
-    let pvStarIdx = 0;
-
-    while (idx < PARTICLE_COUNT) {
-        const i3 = idx * 3;
-
-        const isMega = pvStarIdx < MEGA_COUNT;
-        const isBright = !isMega && pvStarIdx < (MEGA_COUNT + BRIGHT_COUNT);
-        const isMedium = !isMega && !isBright && pvStarIdx < (MEGA_COUNT + BRIGHT_COUNT + MEDIUM_COUNT);
-        const isDebris = !isMega && !isBright && !isMedium && pvStarIdx < (MEGA_COUNT + BRIGHT_COUNT + MEDIUM_COUNT + DEBRIS_COUNT);
-
-        if (isDebris) {
-            // --- Deep-space asteroids / debris ---
-            const dist = starBaseR * 0.8 + Math.random() * starBaseR * 0.6;
-            const st = Math.random() * Math.PI * 2;
-            const sp = Math.random() * Math.PI;
-            basePositions[i3] = dist * Math.sin(sp) * Math.cos(st);
-            basePositions[i3 + 1] = dist * Math.sin(sp) * Math.sin(st);
-            basePositions[i3 + 2] = dist * Math.cos(sp);
-            localOffsets[i3] = basePositions[i3];
-            localOffsets[i3 + 1] = basePositions[i3 + 1];
-            localOffsets[i3 + 2] = basePositions[i3 + 2];
-            particleBodyId[idx] = -1;
-            const rt = Math.random();
-            let cr, cg, cb;
-            if (rt < 0.2) { cr = 1.0; cg = 0.55 + Math.random() * 0.25; cb = 0.1 + Math.random() * 0.15; }
-            else if (rt < 0.4) { cr = 1.0; cg = 0.8 + Math.random() * 0.2; cb = 0.3 + Math.random() * 0.2; }
-            else if (rt < 0.6) { cr = 0.6 + Math.random() * 0.3; cg = 0.75 + Math.random() * 0.2; cb = 1.0; }
-            else if (rt < 0.75) { cr = 1.0; cg = 1.0; cb = 0.8 + Math.random() * 0.2; }
-            else if (rt < 0.88) { cr = 0.9 + Math.random() * 0.1; cg = 0.4 + Math.random() * 0.2; cb = 0.2 + Math.random() * 0.15; }
-            else { const g = 0.7 + Math.random() * 0.3; cr = g; cg = g; cb = g; }
-            const brightness = 0.8 + Math.random() * 1.2;
-            colors[i3] = cr * brightness; colors[i3 + 1] = cg * brightness; colors[i3 + 2] = cb * brightness;
-            sizes[idx] = Math.random() > 0.75 ? 3.0 + Math.random() * 3.5 : 1.5 + Math.random() * 2.0;
-        } else {
-            // --- Stars (4 tiers matching solar system view quality) ---
-            let sr;
-            if (isMega) {
-                sr = starBaseR + Math.random() * 200;
-            } else if (isBright) {
-                sr = starBaseR + Math.random() * 300;
-            } else if (isMedium) {
-                sr = starBaseR + Math.random() * 350;
-            } else {
-                sr = starBaseR + Math.random() * 400;
-            }
-
-            const st = Math.random() * Math.PI * 2;
-            const sp = Math.random() * Math.PI;
-            basePositions[i3] = sr * Math.sin(sp) * Math.cos(st);
-            basePositions[i3 + 1] = sr * Math.sin(sp) * Math.sin(st);
-            basePositions[i3 + 2] = sr * Math.cos(sp);
-            localOffsets[i3] = basePositions[i3];
-            localOffsets[i3 + 1] = basePositions[i3 + 1];
-            localOffsets[i3 + 2] = basePositions[i3 + 2];
-
-            if (isMega) {
-                particleBodyId[idx] = -4;
-                const t = Math.random();
-                let cr, cg, cb;
-                if (t < 0.4) { cr = 1.0; cg = 1.0; cb = 1.0; }
-                else if (t < 0.6) { cr = 0.8; cg = 0.9; cb = 1.0; }
-                else if (t < 0.8) { cr = 1.0; cg = 0.95; cb = 0.7; }
-                else { cr = 1.0; cg = 0.6; cb = 0.3; }
-                colors[i3] = cr * 8.0; colors[i3 + 1] = cg * 8.0; colors[i3 + 2] = cb * 8.0;
-                sizes[idx] = 7.0 + Math.random() * 4.0;
-            } else if (isBright) {
-                particleBodyId[idx] = -4;
-                const t = Math.random();
-                let cr, cg, cb;
-                if (t < 0.25) { cr = 1.0; cg = 1.0; cb = 1.0; }
-                else if (t < 0.45) { cr = 0.7; cg = 0.8; cb = 1.0; }
-                else if (t < 0.60) { cr = 1.0; cg = 0.95; cb = 0.8; }
-                else if (t < 0.75) { cr = 1.0; cg = 0.85; cb = 0.5; }
-                else if (t < 0.85) { cr = 1.0; cg = 0.7; cb = 0.4; }
-                else if (t < 0.95) { cr = 1.0; cg = 0.4; cb = 0.3; }
-                else { cr = 0.5; cg = 0.6; cb = 1.0; }
-                colors[i3] = cr * 6.0; colors[i3 + 1] = cg * 6.0; colors[i3 + 2] = cb * 6.0;
-                sizes[idx] = 4.0 + Math.random() * 3.0;
-            } else if (isMedium) {
-                particleBodyId[idx] = -4;
-                const t = Math.random();
-                let cr, cg, cb;
-                if (t < 0.5) { cr = 1.0; cg = 1.0; cb = 1.0; }
-                else if (t < 0.7) { cr = 0.8; cg = 0.9; cb = 1.0; }
-                else if (t < 0.85) { cr = 1.0; cg = 0.9; cb = 0.7; }
-                else { cr = 1.0; cg = 0.6; cb = 0.4; }
-                colors[i3] = cr * 4.0; colors[i3 + 1] = cg * 4.0; colors[i3 + 2] = cb * 4.0;
-                sizes[idx] = 2.8 + Math.random() * 2.0;
-            } else {
-                // Background star dust
-                particleBodyId[idx] = -1;
-                const brightness = 1.0 + Math.random() * 1.2;
-                const tint = Math.random();
-                if (tint < 0.6) {
-                    colors[i3] = brightness; colors[i3 + 1] = brightness; colors[i3 + 2] = brightness;
-                } else if (tint < 0.8) {
-                    colors[i3] = brightness * 0.8; colors[i3 + 1] = brightness * 0.85; colors[i3 + 2] = brightness;
-                } else {
-                    colors[i3] = brightness; colors[i3 + 1] = brightness * 0.9; colors[i3 + 2] = brightness * 0.8;
-                }
-                sizes[idx] = 1.3 + Math.random() * 1.5;
-            }
-        }
-
-        idx++;
-        pvStarIdx++;
-    }
-
-    // Store base colors for zoom-based brightness boost
-    baseColors.set(colors);
-
-    // INSTANT planet formation — copy base positions directly so planet appears immediately
-    positions.set(basePositions);
-
-    geometry.attributes.position.needsUpdate = true;
-    geometry.attributes.color.needsUpdate = true;
-    geometry.attributes.size.needsUpdate = true;
-
-    document.getElementById('planet-name').innerText = view.name;
+    uploadAllAttributes();
+    const moonCount = typeof view.realMoonCount === 'number' ? view.realMoonCount : null;
+    const moonHint = moonCount !== null ? ` · ${moonCount} moon${moonCount === 1 ? '' : 's'}` : '';
+    setTitleTheme(view.name, view.accent || '#ffaa44', `Detail view${moonHint} · Double-click to return`);
 }
 
-// --- 7. VIEW SWITCHING ---
+// --- 7. INPUT & VIEW STATE ---
+let handRotation = { x: 0, y: 0 };
+let handVelocity = { x: 0, y: 0 };
+let ambientSpinY = 0;
+let lastHandPos = null;
+let smoothedHandPos = null;
+let activeHandLabel = null;
+const handEmaAlpha = isMobile ? 0.48 : 0.62; // Higher = faster, snappier tracking
+const handDeadZone = isMobile ? 0.003 : 0.002;
+const handSensitivity = isMobile ? 14 : 18;
+const handMaxDelta = 0.28; // Allow fast hand sweeps without dropping them
+const handMaxVelocity = 0.28;
+const THUMBS_UP_HOLD_MS = 350;
+const THUMBS_UP_MIN_FRAMES = 4;
+const THUMBS_UP_RELEASE_GRACE_MS = 120;
+const THUMBS_UP_COOLDOWN_MS = 900;
+const MIN_HAND_SCORE = 0.70;
+const MIN_PALM_SIZE = 0.06;
+let thumbsUpDir = 0;
+let thumbsUpStartTime = 0;
+let thumbsUpFrames = 0;
+let thumbsUpLastSeenTime = 0;
+let thumbsUpArmed = true;
+
+let expansionFactor = 0;
+let smoothedExpansion = 0;
+let touchExpansion = 0;
+let userZoomOffset = 0;
+let lastSwitchTime = 0;
+
+let focusedPlanetIdx = -1;
+let focusTransition = 0;
+let cameraTargetX = 0;
+let cameraTargetY = 0;
+let lastPlanetViewIndex = 0;
+let focusBeforeSequence = -1;
+let focusBeforeClick = -1;
+let lastClickTimestamp = 0;
+const DBLCLICK_THRESHOLD_MS = 300;
+
+function resetCameraState(resetFocus = true) {
+    handRotation.x = 0;
+    handRotation.y = 0;
+    handVelocity.x = 0;
+    handVelocity.y = 0;
+    ambientSpinY = 0;
+    userZoomOffset = 0;
+    touchExpansion = 0;
+    expansionFactor = 0;
+    smoothedExpansion = 0;
+    if (resetFocus) {
+        focusedPlanetIdx = -1;
+        focusTransition = 0;
+    }
+}
+
 function switchView(index) {
-    currentViewIndex = index;
-    const view = PLANET_VIEWS[index];
+    currentViewIndex = (index + PLANET_VIEWS.length) % PLANET_VIEWS.length;
+    const view = PLANET_VIEWS[currentViewIndex];
+
     if (view.isSolarSystem) {
-        // Snap tilt and camera so planets are never viewed edge-on on the first
-        // frame after returning to the solar system.
-        particleSystem.rotation.x = -0.55;
+        particleSystem.rotation.x = DEFAULT_SOLAR_TILT_X;
         particleSystem.rotation.y = 0;
-        camera.position.z = isMobile ? 520 : 450;
-        camera.position.x = 0;
-        camera.position.y = 0;
+        camera.position.set(0, 0, DEFAULT_SOLAR_CAM_Z);
         generateSolarSystem();
     } else {
+        resetCameraState(true);
+        particleSystem.rotation.set(0, 0, 0);
+        camera.position.set(0, 0, isMobile ? 180 : 150);
         generatePlanetView(view);
     }
+    updateActiveNavPill(currentViewIndex);
 }
 
-switchView(0); // Start with Solar System
-
-// --- 8. UPDATE SOLAR SYSTEM ORBITS ---
+// --- 8. SOLAR SYSTEM ORBIT UPDATE ---
 function updateOrbits(dt) {
     if (!isSolarSystemView) return;
-    // Normalize to 60fps baseline so orbit speed is frame-rate independent.
-    // Cap at 3× to absorb rare spikes (tab switching, first frame, etc.)
     const dtScale = Math.min(dt * 60, 3);
 
     for (let b = 0; b < BODIES.length; b++) {
         orbitAngles[b] += BODIES[b].speed * 0.008 * dtScale;
+        const a = orbitAngles[b];
+        const body = BODIES[b];
+        bodyPosX[b] = Math.cos(a) * body.orbitR;
+        bodyPosY[b] = Math.sin(a) * body.orbitR * Math.sin(body.inc || 0);
+        bodyPosZ[b] = Math.sin(a) * body.orbitR;
+        const spin = b === 0 ? (ambientTime * 0.03) : (ambientTime * (0.05 + b * 0.008));
+        bodyCosA[b] = Math.cos(spin);
+        bodySinA[b] = Math.sin(spin);
     }
 
-    // Update all moon orbits — data-driven, single source of truth
     for (const moon of SOLAR_SYSTEM_MOONS) {
         moonOrbitAnglesMap[moon.bodyId] += moon.orbitSpeed * dtScale;
     }
-
-    for (const range of bodyRanges) {
-        const b = range.bodyIdx;
-        const a = orbitAngles[b];
-        const ox = Math.cos(a) * BODIES[b].orbitR;
-        const oz = Math.sin(a) * BODIES[b].orbitR;
-        for (let idx = range.start; idx < range.end; idx++) {
-            const i3 = idx * 3;
-            basePositions[i3] = ox + localOffsets[i3];
-            basePositions[i3 + 1] = localOffsets[i3 + 1];
-            basePositions[i3 + 2] = oz + localOffsets[i3 + 2];
-        }
-    }
 }
 
-// --- 9A. MOBILE TOUCH CONTROLS ---
-let touchStartX = 0, touchStartY = 0;
-let touchRotationX = 0, touchRotationY = 0;
+// --- 9. HIT TESTING & PROJECTION ---
+function projectToScreen(x, y, z) {
+    const vec = new THREE.Vector3(x, y, z);
+    vec.applyMatrix4(particleSystem.matrixWorld);
+    vec.project(camera);
+    return {
+        x: (vec.x * 0.5 + 0.5) * window.innerWidth,
+        y: (-vec.y * 0.5 + 0.5) * window.innerHeight
+    };
+}
+
+function getPlanetCenter(bodyIdx) {
+    if (!isSolarSystemView) return null;
+    const a = orbitAngles[bodyIdx];
+    const body = BODIES[bodyIdx];
+    return {
+        x: Math.cos(a) * body.orbitR,
+        y: Math.sin(a) * body.orbitR * Math.sin(body.inc || 0),
+        z: Math.sin(a) * body.orbitR
+    };
+}
+
+function findClickedPlanet(screenX, screenY) {
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    const hitRadius = 45;
+    const activeExp = Math.max(expansionFactor, touchExpansion);
+
+    for (let b = 0; b < BODIES.length; b++) {
+        const center = getPlanetCenter(b);
+        if (!center) continue;
+        const screen = projectToScreen(center.x, center.y, center.z);
+        const dist = Math.hypot(screen.x - screenX, screen.y - screenY);
+        const zoomBoost = Math.max(1, 1 + activeExp * 0.4);
+        const scaledRadius = (hitRadius + BODIES[b].r * 2.5) * zoomBoost;
+        if (dist < scaledRadius && dist < bestDist) {
+            bestDist = dist;
+            bestIdx = b;
+        }
+    }
+    return bestIdx;
+}
+
+// --- 10. MOBILE TOUCH CONTROLS ---
+let touchStartX = 0;
+let touchStartY = 0;
+let touchDownX = 0;
+let touchDownY = 0;
+let touchMoved = false;
+let wasMultiTouch = false;
 let initialPinchDistance = 0;
-let touchExpansion = 0;
 let lastTapTime = 0;
-let focusBeforeTap = -1; // snapshot of focusedPlanetIdx before the first tap, so double-tap can revert it
+let focusBeforeTap = -1;
+const TAP_MOVE_THRESHOLD_PX = 12;
+
+function returnFromDetailView() {
+    // Always return to Solar System focused on the planet currently being viewed
+    // (for standalone Moon view [5], focus Earth [3]).
+    const targetBodyIdx = currentViewIndex === 5 ? 3 : BODY_TO_PLANET_VIEW.indexOf(currentViewIndex);
+    resetCameraState(false);
+    focusTransition = 0;
+    switchView(0);
+    focusedPlanetIdx = targetBodyIdx >= 0 ? targetBodyIdx : -1;
+}
 
 if (isMobile) {
-    // Touch drag for rotation
     renderer.domElement.addEventListener('touchstart', (e) => {
         if (e.touches.length === 1) {
-            touchStartX = e.touches[0].clientX;
-            touchStartY = e.touches[0].clientY;
+            touchStartX = touchDownX = e.touches[0].clientX;
+            touchStartY = touchDownY = e.touches[0].clientY;
+            touchMoved = false;
         } else if (e.touches.length === 2) {
-            const dx = e.touches[0].clientX - e.touches[1].clientX;
-            const dy = e.touches[0].clientY - e.touches[1].clientY;
-            initialPinchDistance = Math.sqrt(dx * dx + dy * dy);
+            wasMultiTouch = true;
+            touchMoved = true;
+            initialPinchDistance = Math.hypot(
+                e.touches[0].clientX - e.touches[1].clientX,
+                e.touches[0].clientY - e.touches[1].clientY
+            );
         }
-    });
+    }, { passive: true });
 
     renderer.domElement.addEventListener('touchmove', (e) => {
         e.preventDefault();
-
-        if (e.touches.length === 1) {
-            // Single finger drag = rotate
-            const deltaX = e.touches[0].clientX - touchStartX;
-            const deltaY = e.touches[0].clientY - touchStartY;
-            touchRotationY += deltaX * 0.01;
-            touchRotationX += deltaY * 0.01;
-            // Drive scene rotation directly — touchRotation* kept only for reset logic
+        if (e.touches.length === 1 && !wasMultiTouch) {
+            const x = e.touches[0].clientX;
+            const y = e.touches[0].clientY;
+            if (Math.hypot(x - touchDownX, y - touchDownY) > TAP_MOVE_THRESHOLD_PX) {
+                touchMoved = true;
+            }
+            const deltaX = x - touchStartX;
+            const deltaY = y - touchStartY;
             const tSens = 0.012;
             handRotation.y += deltaX * tSens;
             handRotation.x += deltaY * tSens;
-            handVelocity.y = handVelocity.y * 0.5 + (deltaX * tSens) * 0.5;
-            handVelocity.x = handVelocity.x * 0.5 + (deltaY * tSens) * 0.5;
-            handVelocity.x = Math.sign(handVelocity.x) * Math.min(Math.abs(handVelocity.x), handMaxVelocity);
-            handVelocity.y = Math.sign(handVelocity.y) * Math.min(Math.abs(handVelocity.y), handMaxVelocity);
-            touchStartX = e.touches[0].clientX;
-            touchStartY = e.touches[0].clientY;
+            const vx = handVelocity.x * 0.5 + deltaY * tSens * 0.5;
+            const vy = handVelocity.y * 0.5 + deltaX * tSens * 0.5;
+            handVelocity.x = Math.sign(vx) * Math.min(Math.abs(vx), handMaxVelocity);
+            handVelocity.y = Math.sign(vy) * Math.min(Math.abs(vy), handMaxVelocity);
+            touchStartX = x;
+            touchStartY = y;
         } else if (e.touches.length === 2) {
-            // Pinch gesture = expand/contract
-            const dx = e.touches[0].clientX - e.touches[1].clientX;
-            const dy = e.touches[0].clientY - e.touches[1].clientY;
-            const distance = Math.sqrt(dx * dx + dy * dy);
-            const pinchDelta = (distance - initialPinchDistance) * 0.01;
-            touchExpansion = Math.max(0, Math.min(5, touchExpansion + pinchDelta));
+            wasMultiTouch = true;
+            touchMoved = true;
+            const distance = Math.hypot(
+                e.touches[0].clientX - e.touches[1].clientX,
+                e.touches[0].clientY - e.touches[1].clientY
+            );
+            const pinchDelta = (distance - initialPinchDistance) * 0.012;
+            // Match gestureHandZoom's 0..2.2 range so there is no dead-zone while pinching
+            touchExpansion = Math.max(0, Math.min(2.2, touchExpansion + pinchDelta));
             initialPinchDistance = distance;
         }
     }, { passive: false });
 
     renderer.domElement.addEventListener('touchend', (e) => {
-        if (e.touches.length === 0) {
-            const now = Date.now();
-            const tapX = touchStartX;
-            const tapY = touchStartY;
+        if (e.touches.length !== 0) return;
 
-            if (now - lastTapTime > 350) {
-                // ── FIRST TAP  ── mirrors desktop 'click' handler exactly ──────────
-                // New sequence: snapshot focus state BEFORE this sequence begins.
-                focusBeforeSequence = focusedPlanetIdx;
-                // Per-tap snapshot so the second tap can revert this tap's change.
-                focusBeforeTap = focusedPlanetIdx;
+        // Ignore tap/double-tap detection after dragging or two-finger pinching
+        if (touchMoved || wasMultiTouch) {
+            touchMoved = false;
+            wasMultiTouch = false;
+            return;
+        }
 
-                if (isSolarSystemView) {
-                    const clickedIdx = findClickedPlanet(tapX, tapY);
-                    if (clickedIdx >= 0) {
-                        if (focusedPlanetIdx !== clickedIdx) focusTransition = 0;
-                        focusedPlanetIdx = clickedIdx;
-                    } else {
-                        focusedPlanetIdx = -1;
-                    }
-                }
-                lastTapTime = now;
+        const now = Date.now();
+        const tapX = touchDownX;
+        const tapY = touchDownY;
 
-            } else {
-                // ── SECOND TAP (double-tap) ── mirrors desktop 'dblclick' handler exactly ──
-                // Revert the focus change the first tap made — same as dblclick reverts click.
-                focusedPlanetIdx = focusBeforeTap;
-                focusTransition = 0;
-
-                if (isSolarSystemView) {
-                    // Navigate into the tapped planet's view.
-                    const clickedIdx = findClickedPlanet(tapX, tapY);
-                    if (clickedIdx >= 0 && clickedIdx < BODY_TO_PLANET_VIEW.length) {
-                        focusedPlanetIdx = -1;
-                        focusTransition = 0;
-                        lastPlanetViewIndex = clickedIdx;
-                        currentViewIndex = BODY_TO_PLANET_VIEW[clickedIdx];
-                        switchView(currentViewIndex);
-                    } else {
-                        // Double-tapped empty space — cycle views.
-                        currentViewIndex = (currentViewIndex + 1) % PLANET_VIEWS.length;
-                        focusedPlanetIdx = -1;
-                        focusTransition = 0;
-                        if (PLANET_VIEWS[currentViewIndex].isSolarSystem) {
-                            handRotation.x = 0; handRotation.y = 0;
-                            handVelocity.x = 0; handVelocity.y = 0;
-                            userZoomOffset = 0;
-                            touchRotationX = 0; touchRotationY = 0;
-                        }
-                        switchView(currentViewIndex);
-                    }
+        if (now - lastTapTime > 350) {
+            focusBeforeSequence = focusedPlanetIdx;
+            focusBeforeTap = focusedPlanetIdx;
+            if (isSolarSystemView) {
+                const clickedIdx = findClickedPlanet(tapX, tapY);
+                if (clickedIdx >= 0) {
+                    if (focusedPlanetIdx !== clickedIdx) focusTransition = 0;
+                    focusedPlanetIdx = clickedIdx;
                 } else {
-                    // In planet view — double-tap returns to solar system.
-                    focusTransition = 0;
-                    userZoomOffset = 0;
-                    handRotation.x = 0; handRotation.y = 0;
-                    handVelocity.x = 0; handVelocity.y = 0;
-                    touchRotationX = 0; touchRotationY = 0;
-                    currentViewIndex = 0;
-                    switchView(0);
-                    // Restore focus to the state BEFORE the sequence began —
-                    // same as desktop dblclick uses focusBeforeSequence.
-                    // This puts the camera back on the planet we double-tapped into.
-                    focusedPlanetIdx = focusBeforeSequence >= 0 ? focusBeforeSequence : lastPlanetViewIndex;
+                    focusedPlanetIdx = -1;
                 }
-                lastTapTime = 0; // reset — next tap is a fresh sequence
             }
+            lastTapTime = now;
+        } else {
+            focusedPlanetIdx = focusBeforeTap;
+            focusTransition = 0;
+
+            if (isSolarSystemView) {
+                const clickedIdx = findClickedPlanet(tapX, tapY);
+                if (clickedIdx >= 0 && clickedIdx < BODY_TO_PLANET_VIEW.length) {
+                    focusedPlanetIdx = -1;
+                    lastPlanetViewIndex = clickedIdx;
+                    switchView(BODY_TO_PLANET_VIEW[clickedIdx]);
+                } else {
+                    switchView(currentViewIndex + 1);
+                }
+            } else {
+                returnFromDetailView();
+            }
+            lastTapTime = 0;
         }
     });
 }
 
-// --- 9A2. DESKTOP MOUSE DRAG ROTATION ---
-let isMouseDragging = false; // module-scope so hover cursor listener can check it
+// --- 11. DESKTOP MOUSE & KEYBOARD CONTROLS ---
+let isMouseDragging = false;
 if (!isMobile) {
-    let lastMouseX = 0, lastMouseY = 0;
+    let lastMouseX = 0;
+    let lastMouseY = 0;
     const mouseSensitivity = 0.008;
 
     renderer.domElement.addEventListener('mousedown', (e) => {
-        if (e.button === 0) { // left button only
+        if (e.button === 0) {
             isMouseDragging = true;
             lastMouseX = e.clientX;
             lastMouseY = e.clientY;
@@ -1536,17 +1530,20 @@ if (!isMobile) {
     });
 
     renderer.domElement.addEventListener('mousemove', (e) => {
-        if (!isMouseDragging) return;
-        const deltaX = e.clientX - lastMouseX;
-        const deltaY = e.clientY - lastMouseY;
-        handRotation.y += deltaX * mouseSensitivity;
-        handRotation.x += deltaY * mouseSensitivity;
-        handVelocity.y = handVelocity.y * 0.5 + (deltaX * mouseSensitivity) * 0.5;
-        handVelocity.x = handVelocity.x * 0.5 + (deltaY * mouseSensitivity) * 0.5;
-        handVelocity.x = Math.sign(handVelocity.x) * Math.min(Math.abs(handVelocity.x), handMaxVelocity);
-        handVelocity.y = Math.sign(handVelocity.y) * Math.min(Math.abs(handVelocity.y), handMaxVelocity);
-        lastMouseX = e.clientX;
-        lastMouseY = e.clientY;
+        if (isMouseDragging) {
+            const deltaX = e.clientX - lastMouseX;
+            const deltaY = e.clientY - lastMouseY;
+            handRotation.y += deltaX * mouseSensitivity;
+            handRotation.x += deltaY * mouseSensitivity;
+            const vx = handVelocity.x * 0.5 + deltaY * mouseSensitivity * 0.5;
+            const vy = handVelocity.y * 0.5 + deltaX * mouseSensitivity * 0.5;
+            handVelocity.x = Math.sign(vx) * Math.min(Math.abs(vx), handMaxVelocity);
+            handVelocity.y = Math.sign(vy) * Math.min(Math.abs(vy), handMaxVelocity);
+            lastMouseX = e.clientX;
+            lastMouseY = e.clientY;
+        } else if (isSolarSystemView) {
+            renderer.domElement.style.cursor = findClickedPlanet(e.clientX, e.clientY) >= 0 ? 'pointer' : 'default';
+        }
     });
 
     const stopMouseDrag = () => {
@@ -1557,914 +1554,691 @@ if (!isMobile) {
     renderer.domElement.addEventListener('mouseleave', stopMouseDrag);
 }
 
-// --- 9C. GYROSCOPE DISABLED — hand tracking used on all devices ---
-let gyroEnabled = false;
-let gyroRotationX = 0, gyroRotationY = 0;
-
-// --- 9B. MEDIAPIPE HAND TRACKING ---
-// Left hand thumbs up = previous planet, Right hand thumbs up = next planet
-const videoElement = document.getElementById('webcam');
-let handRotation = { x: 0, y: 0 };
-let handVelocity = { x: 0, y: 0 };  // inertia: coasts after hand leaves
-let lastHandPos = null;             // previous wrist position for delta calc
-let smoothedWrist = null;             // EMA-smoothed wrist for jitter removal
-const wristSmooth     = isMobile ? 0.28 : 0.10; // EMA smoothing — kept low so solar system snaps feel instant
-const handDeadZone    = isMobile ? 0.005 : 0.003; // jitter cutoff — mobile cams are noisier
-const handSensitivity = isMobile ? 9    : 13;     // rotation speed — desktop cams more precise
-const handMaxVelocity = 0.30;                      // velocity cap — prevents runaway spins
-let expansionFactor = 0;
-let smoothedExpansion = 0;
-let lastSwitchTime = 0;
-
-// --- SCROLL WHEEL ZOOM ---
-let userZoomOffset = 0;
 window.addEventListener('wheel', (e) => {
     e.preventDefault();
     userZoomOffset += e.deltaY * 0.25;
-    // Clamp: max zoom-out +300, max zoom-in -240 (keeps min cam dist ~40)
     userZoomOffset = Math.max(-390, Math.min(500, userZoomOffset));
 }, { passive: false });
 
-// --- PLANET FOCUS/ZOOM SYSTEM ---
-// Click any planet in solar system view to zoom into it
-let focusedPlanetIdx = -1;         // -1 = no focus (full solar system), 0-8 = focused on BODIES[idx]
-let focusTransition = 0;           // 0 = fully unfocused, 1 = fully focused (smooth lerp)
-let cameraTargetX = 0, cameraTargetY = 0; // camera look-at target for focused planet
-const FOCUS_CAM_DISTANCE = 70;     // How close camera gets to focused planet — far enough to see whole planet
-const FOCUS_TRANSITION_SPEED = 0.04; // Smooth transition speed
-
-// Project a 3D world position to 2D screen coordinates
-// Takes local-space coordinates and transforms through particleSystem's matrix
-function projectToScreen(x, y, z) {
-    const vec = new THREE.Vector3(x, y, z);
-    // Transform from particle system local space to world space
-    vec.applyMatrix4(particleSystem.matrixWorld);
-    vec.project(camera);
-    return {
-        x: (vec.x * 0.5 + 0.5) * window.innerWidth,
-        y: (-vec.y * 0.5 + 0.5) * window.innerHeight
-    };
-}
-
-// Get current world center of planet bodyIdx
-// Accounts for hand-expansion orbit scaling so clicks match visual positions
-function getPlanetCenter(bodyIdx) {
-    if (!isSolarSystemView || bodyRanges.length === 0) return null;
-    const a = orbitAngles[bodyIdx];
-    const body = BODIES[bodyIdx];
-    // When focused, particles don't expand (expansionForSpread=0), so use scale 1
-    const isFocusActive = focusedPlanetIdx >= 0 && focusTransition > 0.3;
-    const effectiveExpansion = isFocusActive ? 0 : expansionFactor;
-    const orbitScale = 1 + effectiveExpansion * 1.5;
-    return {
-        x: Math.cos(a) * body.orbitR * orbitScale,
-        y: Math.sin(a) * body.orbitR * Math.sin(body.inc || 0) * orbitScale,
-        z: Math.sin(a) * body.orbitR * orbitScale
-    };
-}
-
-// Find which planet was clicked (returns body index or -1)
-function findClickedPlanet(screenX, screenY) {
-    let bestIdx = -1;
-    let bestDist = Infinity;
-    const hitRadius = 45; // pixels — tolerance for click detection
-
-    for (let b = 0; b < BODIES.length; b++) {
-        const center = getPlanetCenter(b);
-        if (!center) continue;
-        const screen = projectToScreen(center.x, center.y, center.z);
-        const dx = screen.x - screenX;
-        const dy = screen.y - screenY;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        // Scale hit radius by planet size and zoom level for easier clicking
-        const zoomBoost = Math.max(1, 1 + expansionFactor * 0.5);
-        const scaledRadius = (hitRadius + BODIES[b].r * 2.5) * zoomBoost;
-        if (dist < scaledRadius && dist < bestDist) {
-            bestDist = dist;
-            bestIdx = b;
-        }
-    }
-    return bestIdx;
-}
-
-// Hover cursor change — pointer when over a planet in solar system view
-renderer.domElement.addEventListener('mousemove', (e) => {
-    if (!isSolarSystemView || isMouseDragging) return; // don't override grab cursor during drag
-    const hovered = findClickedPlanet(e.clientX, e.clientY);
-    renderer.domElement.style.cursor = hovered >= 0 ? 'pointer' : 'default';
-});
-
-// Click handler for planet focus
-// focusBeforeSequence: snapshot of focusedPlanetIdx at the START of a click sequence,
-// so returning from a planet view can restore the planet that was selected beforehand.
-let focusBeforeSequence = -1;
-let focusBeforeClick = -1;
-let lastClickTimestamp = 0;
-const DBLCLICK_THRESHOLD_MS = 300;
-
 renderer.domElement.addEventListener('click', (e) => {
-    if (isMobile) return; // touch devices use touchend handler — ignore synthetic click events
-    if (!isSolarSystemView) return;
+    if (isMobile || !isSolarSystemView) return;
     const now = Date.now();
-    // New sequence (not a rapid double-click) — snapshot pre-sequence focus state.
     if (now - lastClickTimestamp > DBLCLICK_THRESHOLD_MS) {
         focusBeforeSequence = focusedPlanetIdx;
     }
     lastClickTimestamp = now;
-    focusBeforeClick = focusedPlanetIdx; // per-click snapshot so dblclick can revert
+    focusBeforeClick = focusedPlanetIdx;
     const clickedIdx = findClickedPlanet(e.clientX, e.clientY);
     if (clickedIdx >= 0) {
-        // Always focus the clicked planet — never toggle off on same-planet click
-        // (toggling caused zoom-in → zoom-out stutter on double-click).
-        if (focusedPlanetIdx !== clickedIdx) focusTransition = 0; // fresh transition when switching
+        if (focusedPlanetIdx !== clickedIdx) focusTransition = 0;
         focusedPlanetIdx = clickedIdx;
     } else {
-        // Clicked empty space — unfocus.
         focusedPlanetIdx = -1;
     }
 });
 
-// Double-click: in solar system → go to planet view; in planet view → go back to solar system
-let lastPlanetViewIndex = 0; // Remember which planet we were viewing (BODIES index)
 renderer.domElement.addEventListener('dblclick', (e) => {
-    if (isMobile) return; // touch devices use touchend handler — ignore synthetic dblclick events
-    // Revert the focus change made by the preceding click events so we enter
-    // the planet view from a clean state (no partial focus zoom in progress).
-    focusedPlanetIdx = focusBeforeClick;
+    if (isMobile) return;
 
     if (isSolarSystemView) {
-        // Re-derive the clicked planet directly from cursor position — independent of focusedPlanetIdx.
+        focusedPlanetIdx = focusBeforeClick;
         const clickedIdx = findClickedPlanet(e.clientX, e.clientY);
         if (clickedIdx >= 0 && clickedIdx < BODY_TO_PLANET_VIEW.length) {
-            // Use BODY_TO_PLANET_VIEW so Mars → PLANET_VIEWS[6], not Moon at [5].
             focusedPlanetIdx = -1;
             focusTransition = 0;
             lastPlanetViewIndex = clickedIdx;
-            currentViewIndex = BODY_TO_PLANET_VIEW[clickedIdx];
-            switchView(currentViewIndex);
+            switchView(BODY_TO_PLANET_VIEW[clickedIdx]);
         }
     } else {
-        // In planet view — double-click returns to solar system.
-        // Reset accumulated state to avoid edge-on/flat-planet issues.
-        focusTransition = 0;
-        userZoomOffset = 0;
-        handRotation.x = 0;
-        handRotation.y = 0;
-        handVelocity.x = 0;
-        handVelocity.y = 0;
-        touchRotationX = 0;
-        touchRotationY = 0;
-        currentViewIndex = 0;
-        switchView(0);
-        // Restore the focus state from BEFORE the double-click sequence began:
-        //   • Single-clicked a planet first → return with that planet focused.
-        //   • Double-clicked with no prior selection → return to default (no focus).
-        // focusTransition stays 0 so camera starts from the default distance and
-        // smoothly flies in — avoids the flat-planet issue.
-        focusedPlanetIdx = focusBeforeSequence;
+        returnFromDetailView();
     }
 });
 
-// Escape key to unfocus
 window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && focusedPlanetIdx >= 0) {
         focusedPlanetIdx = -1;
+        showGestureIndicator('Unfocused');
+    } else if (e.key === 'ArrowRight') {
+        focusedPlanetIdx = -1;
+        focusTransition = 0;
+        switchView(currentViewIndex + 1);
+    } else if (e.key === 'ArrowLeft') {
+        focusedPlanetIdx = -1;
+        focusTransition = 0;
+        switchView(currentViewIndex - 1);
+    } else if (e.key.toLowerCase() === 'r') {
+        resetCameraState(true);
+        showGestureIndicator('View Reset');
+    } else if (e.key >= '0' && e.key <= '9') {
+        const idx = parseInt(e.key, 10);
+        if (idx < PLANET_VIEWS.length) {
+            focusedPlanetIdx = -1;
+            focusTransition = 0;
+            switchView(idx);
+        }
     }
 });
 
-const hands = new Hands({
-    locateFile: (file) => {
-        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+dismissLoadingBtn.addEventListener('click', () => {
+    hideLoadingOverlay();
+    setCameraStatus('Mouse / touch controls active');
+});
+
+resetBtn.addEventListener('click', () => {
+    resetCameraState(true);
+    if (isSolarSystemView) {
+        particleSystem.rotation.x = DEFAULT_SOLAR_TILT_X;
+        particleSystem.rotation.y = 0;
     }
+    showGestureIndicator('View Reset');
 });
 
-hands.setOptions({
-    maxNumHands: 2,
-    modelComplexity: isMobile ? 0 : 1,          // lite model on mobile for speed
-    minDetectionConfidence: isMobile ? 0.5 : 0.6,
-    minTrackingConfidence: isMobile ? 0.4 : 0.6  // lower = fewer re-detections = smoother
+helpToggleBtn.addEventListener('click', () => {
+    const isHidden = helpPanelEl.classList.toggle('hidden');
+    helpToggleBtn.classList.toggle('active', !isHidden);
 });
 
-function isThumbsUp(landmarks) {
+// --- 12. MEDIAPIPE HAND TRACKING (WITH GRACEFUL FALLBACK) ---
+let cameraEnabled = true;
+let cameraUtils = null;
+let hands = null;
+let handTrackingInitialized = false;
+
+function getPalmMetrics(landmarks) {
     const wrist = landmarks[0];
-    const thumbTip = landmarks[4];
-    const thumbMCP = landmarks[2];
-    const indexTip = landmarks[8];
-    const middleTip = landmarks[12];
-    const ringTip = landmarks[16];
-    const pinkyTip = landmarks[20];
-    const thumbUp = thumbTip.y < thumbMCP.y - 0.08;
-    const indexCurled = Math.sqrt(Math.pow(wrist.x - indexTip.x, 2) + Math.pow(wrist.y - indexTip.y, 2)) < 0.22;
-    const middleCurled = Math.sqrt(Math.pow(wrist.x - middleTip.x, 2) + Math.pow(wrist.y - middleTip.y, 2)) < 0.22;
-    const ringCurled = Math.sqrt(Math.pow(wrist.x - ringTip.x, 2) + Math.pow(wrist.y - ringTip.y, 2)) < 0.22;
-    const pinkyCurled = Math.sqrt(Math.pow(wrist.x - pinkyTip.x, 2) + Math.pow(wrist.y - pinkyTip.y, 2)) < 0.22;
-    return thumbUp && indexCurled && middleCurled && ringCurled && pinkyCurled;
+    const indexMcp = landmarks[5];
+    const middleMcp = landmarks[9];
+    const pinkyMcp = landmarks[17];
+    // Use max of vertical palm height and knuckle span so side-profile poses keep stable scale
+    const palmSize = Math.max(
+        Math.hypot(wrist.x - middleMcp.x, wrist.y - middleMcp.y),
+        Math.hypot(indexMcp.x - pinkyMcp.x, indexMcp.y - pinkyMcp.y)
+    );
+    const center = {
+        x: (wrist.x + indexMcp.x + middleMcp.x + pinkyMcp.x) * 0.25,
+        y: (wrist.y + indexMcp.y + middleMcp.y + pinkyMcp.y) * 0.25
+    };
+    return { palmSize, center };
 }
 
-hands.onResults((results) => {
-    document.getElementById('loading').style.display = 'none';
+const HAND_CONNECTIONS = [
+    [0, 1], [1, 2], [2, 3], [3, 4],
+    [0, 5], [5, 6], [6, 7], [7, 8],
+    [5, 9], [9, 10], [10, 11], [11, 12],
+    [9, 13], [13, 14], [14, 15], [15, 16],
+    [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]
+];
 
-    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-        // Use first detected hand for rotation and pinch
-        const landmarks = results.multiHandLandmarks[0];
+function clearWebcamOverlay() {
+    if (!overlayCtx || !webcamOverlay) return;
+    overlayCtx.clearRect(0, 0, webcamOverlay.width, webcamOverlay.height);
+}
 
-        // 1. Delta-based rotation — accumulates on every sweep, unlimited range
-        const rawWrist = landmarks[0];
-        // EMA smoothing on raw wrist position to eliminate jitter
-        if (smoothedWrist === null) {
-            smoothedWrist = { x: rawWrist.x, y: rawWrist.y };
-        } else {
-            smoothedWrist.x += (rawWrist.x - smoothedWrist.x) * (1 - wristSmooth);
-            smoothedWrist.y += (rawWrist.y - smoothedWrist.y) * (1 - wristSmooth);
+function drawWebcamOverlay(landmarksList, handednessList, thumbsIdx) {
+    if (!overlayCtx || !webcamOverlay) return;
+    const w = webcamOverlay.width;
+    const h = webcamOverlay.height;
+    overlayCtx.clearRect(0, 0, w, h);
+
+    for (let i = 0; i < landmarksList.length; i++) {
+        const lm = landmarksList[i];
+        const isThumbs = i === thumbsIdx;
+        const label = handednessList[i] && handednessList[i].label;
+        // Match object-fit: cover cropping if the webcam returns a non-4:3 stream (e.g. 16:9)
+        const vw = videoElement.videoWidth || w;
+        const vh = videoElement.videoHeight || h;
+        const videoAspect = vw / vh;
+        const boxAspect = w / h;
+        let drawW = w, drawH = h, offX = 0, offY = 0;
+        if (videoAspect > boxAspect) {
+            drawW = h * videoAspect;
+            offX = (w - drawW) * 0.5;
+        } else if (videoAspect < boxAspect) {
+            drawH = w / videoAspect;
+            offY = (h - drawH) * 0.5;
         }
-        const wrist = smoothedWrist;
-        if (lastHandPos !== null) {
-            const rawDx = wrist.y - lastHandPos.y;  // vertical move   → X rotation
-            const rawDy = wrist.x - lastHandPos.x;  // horizontal move → Y rotation
-            if (Math.abs(rawDx) > handDeadZone) {
-                const delta = rawDx * handSensitivity;
-                handRotation.x += delta;
-                handVelocity.x = handVelocity.x * 0.5 + delta * 0.5;
-                handVelocity.x = Math.sign(handVelocity.x) * Math.min(Math.abs(handVelocity.x), handMaxVelocity);
-            } else {
-                handVelocity.x *= 0.78; // faster decay when hand holds still
-            }
-            if (Math.abs(rawDy) > handDeadZone) {
-                const delta = rawDy * handSensitivity;
-                handRotation.y += delta;
-                handVelocity.y = handVelocity.y * 0.5 + delta * 0.5;
-                handVelocity.y = Math.sign(handVelocity.y) * Math.min(Math.abs(handVelocity.y), handMaxVelocity);
-            } else {
-                handVelocity.y *= 0.78;
-            }
+        // Mirrored coordinates so skeleton matches CSS scaleX(-1) video while text stays readable
+        const px = (idx) => offX + (1 - lm[idx].x) * drawW;
+        const py = (idx) => offY + lm[idx].y * drawH;
+
+        overlayCtx.strokeStyle = isThumbs ? 'rgba(255, 184, 72, 0.95)' : 'rgba(92, 232, 168, 0.78)';
+        overlayCtx.lineWidth = isThumbs ? 2.2 : 1.3;
+        overlayCtx.beginPath();
+        for (const [a, b] of HAND_CONNECTIONS) {
+            overlayCtx.moveTo(px(a), py(a));
+            overlayCtx.lineTo(px(b), py(b));
         }
-        lastHandPos = { x: wrist.x, y: wrist.y };
+        overlayCtx.stroke();
 
-        // 2. Pinch (Thumb tip=4, Index tip=8) -> Expand particles
-        const thumbTip = landmarks[4];
-        const indexTip = landmarks[8];
-        const dx = thumbTip.x - indexTip.x;
-        const dy = thumbTip.y - indexTip.y;
-        const pinchDistance = Math.sqrt(dx * dx + dy * dy);
-        const rawExpansion = Math.max(0, (pinchDistance - 0.05) * 5);
-        // Smooth expansion to avoid flickering on mobile
-        smoothedExpansion += (rawExpansion - smoothedExpansion) * (isMobile ? 0.3 : 0.5);
-        expansionFactor = smoothedExpansion;
+        for (let p = 0; p < lm.length; p++) {
+            const isThumbTip = p === 4;
+            overlayCtx.fillStyle = (isThumbs && isThumbTip) ? '#ffd166' : (isThumbs ? '#ffaa44' : '#7ef9c2');
+            overlayCtx.beginPath();
+            overlayCtx.arc(px(p), py(p), (isThumbs && isThumbTip) ? 3.4 : 1.8, 0, Math.PI * 2);
+            overlayCtx.fill();
+        }
 
-        // 3. Thumbs Up on either hand -> Switch View
-        // Check all detected hands for thumbs up + determine left/right
-        for (let h = 0; h < results.multiHandLandmarks.length; h++) {
-            const handLandmarks = results.multiHandLandmarks[h];
-            const handedness = results.multiHandedness[h];
-            // MediaPipe reports "Left"/"Right" from camera perspective (mirrored)
-            // So "Right" label = user's left hand, "Left" label = user's right hand
-            const isUserLeftHand = handedness.label === 'Right';
-            const isUserRightHand = handedness.label === 'Left';
+        if (label) {
+            // Show real user hand letter inside the webcam preview corner
+            const userHandLetter = label === 'Right' ? 'L' : (label === 'Left' ? 'R' : '?');
+            overlayCtx.font = 'bold 11px sans-serif';
+            overlayCtx.fillStyle = isThumbs ? '#ffd166' : '#ffffff';
+            overlayCtx.fillText(userHandLetter, Math.max(4, Math.min(w - 14, px(0) - 4)), Math.max(12, Math.min(h - 4, py(0) - 6)));
+        }
+    }
+}
 
-            if (isThumbsUp(handLandmarks)) {
-                const now = Date.now();
-                if (now - lastSwitchTime > 1500) {
-                    if (isUserLeftHand) {
-                        // Left hand thumbs up = previous planet
-                        currentViewIndex = (currentViewIndex - 1 + PLANET_VIEWS.length) % PLANET_VIEWS.length;
-                    } else if (isUserRightHand) {
-                        // Right hand thumbs up = next planet
-                        currentViewIndex = (currentViewIndex + 1) % PLANET_VIEWS.length;
-                    }
-                    focusedPlanetIdx = -1;
-                    focusTransition = 0;
-                    // Reset accumulated rotation when returning to solar system so the
-                    // view always snaps back to the correct tilted orbital perspective.
-                    if (PLANET_VIEWS[currentViewIndex].isSolarSystem) {
-                        handRotation.x = 0;
-                        handRotation.y = 0;
-                        handVelocity.x = 0;
-                        handVelocity.y = 0;
-                        userZoomOffset = 0;
-                    }
-                    switchView(currentViewIndex);
-                    lastSwitchTime = now;
+function resetHandTrackingState() {
+    lastHandPos = null;
+    smoothedHandPos = null;
+    activeHandLabel = null;
+    thumbsUpDir = 0;
+    thumbsUpStartTime = 0;
+    thumbsUpFrames = 0;
+    thumbsUpLastSeenTime = 0;
+    thumbsUpArmed = true;
+    clearWebcamOverlay();
+}
+
+// Strict, scale-invariant thumbs-up detector (prevents phantom triggers when no hand is shown)
+function isThumbsUp(landmarks) {
+    const wrist = landmarks[0];
+    const indexMcp = landmarks[5];
+    const { palmSize } = getPalmMetrics(landmarks);
+    if (palmSize < MIN_PALM_SIZE) return false;
+
+    const thumbMCP = landmarks[2];
+    const thumbIP = landmarks[3];
+    const thumbTip = landmarks[4];
+    const thumbExtension = Math.hypot(thumbTip.x - thumbMCP.x, thumbTip.y - thumbMCP.y) / palmSize;
+    const thumbRise = (thumbMCP.y - thumbTip.y) / palmSize;
+    const thumbFromIndex = Math.hypot(thumbTip.x - indexMcp.x, thumbTip.y - indexMcp.y) / palmSize;
+    const highestKnuckleY = Math.min(landmarks[5].y, landmarks[9].y, landmarks[13].y, landmarks[17].y);
+
+    const thumbExtendedUp =
+        thumbExtension > 0.40 &&
+        thumbRise > 0.30 &&
+        thumbFromIndex > 0.48 &&
+        thumbTip.y < thumbIP.y - 0.02 * palmSize &&
+        thumbIP.y < thumbMCP.y &&
+        thumbTip.y < highestKnuckleY;
+    if (!thumbExtendedUp) return false;
+
+    const isFingerCurled = (mcpIdx, pipIdx, tipIdx) => {
+        const mcp = landmarks[mcpIdx];
+        const pip = landmarks[pipIdx];
+        const tip = landmarks[tipIdx];
+        const pipDist = Math.hypot(wrist.x - pip.x, wrist.y - pip.y);
+        const tipDist = Math.hypot(wrist.x - tip.x, wrist.y - tip.y);
+        const tipToMcp = Math.hypot(tip.x - mcp.x, tip.y - mcp.y) / palmSize;
+        return tipDist < pipDist * 1.18 || tipToMcp < 0.65;
+    };
+
+    return (
+        isFingerCurled(5, 6, 8) &&
+        isFingerCurled(9, 10, 12) &&
+        isFingerCurled(13, 14, 16) &&
+        isFingerCurled(17, 18, 20)
+    );
+}
+
+function stopWebcamTracks() {
+    if (videoElement.srcObject) {
+        videoElement.srcObject.getTracks().forEach((track) => track.stop());
+        videoElement.srcObject = null;
+    }
+}
+
+function setCameraEnabled(enabled) {
+    cameraEnabled = enabled;
+    cameraToggleBtn.textContent = enabled ? 'Camera: On' : 'Camera: Off';
+    cameraToggleBtn.classList.toggle('active', !enabled);
+    videoElement.classList.toggle('hidden', !enabled);
+    if (webcamOverlay) webcamOverlay.classList.toggle('hidden', !enabled);
+
+    if (!enabled) {
+        resetHandTrackingState();
+        stopWebcamTracks();
+        if (cameraUtils && typeof cameraUtils.stop === 'function') {
+            try { cameraUtils.stop(); } catch (_) { /* ignore stop errors */ }
+        }
+        hideLoadingOverlay();
+        setCameraStatus('Camera Off');
+        showGestureIndicator('Camera Off');
+    } else {
+        setCameraStatus('');
+        startHandTracking();
+    }
+}
+
+cameraToggleBtn.addEventListener('click', () => setCameraEnabled(!cameraEnabled));
+
+function startHandTracking() {
+    if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {
+        hideLoadingOverlay();
+        videoElement.classList.add('hidden');
+        cameraToggleBtn.textContent = 'Camera: N/A';
+        cameraToggleBtn.disabled = true;
+        setCameraStatus('Hand tracking unavailable (offline)');
+        return;
+    }
+
+    if (!handTrackingInitialized) {
+        hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: isMobile ? 0 : 1,
+            minDetectionConfidence: isMobile ? 0.68 : 0.72,
+            minTrackingConfidence: isMobile ? 0.60 : 0.65
+        });
+
+        hands.onResults((results) => {
+            if (!cameraEnabled) return;
+            hideLoadingOverlay();
+            setCameraStatus('');
+
+            const rawLandmarksList = results.multiHandLandmarks || [];
+            const rawHandednessList = results.multiHandedness || [];
+
+            // Filter out low-confidence / tiny phantom detections (faces, chairs, lamps, etc.)
+            const landmarksList = [];
+            const handednessList = [];
+            for (let i = 0; i < rawLandmarksList.length; i++) {
+                const lm = rawLandmarksList[i];
+                const h = rawHandednessList[i];
+                if (!h || !h.label) continue;
+                const score = typeof h.score === 'number' ? h.score : 1.0;
+                if (score < MIN_HAND_SCORE) continue;
+                if (getPalmMetrics(lm).palmSize < MIN_PALM_SIZE) continue;
+                landmarksList.push(lm);
+                handednessList.push(h);
+            }
+
+            if (landmarksList.length === 0) {
+                resetHandTrackingState();
+                return;
+            }
+
+            // 1. Check thumbs-up FIRST — requires sustained hold + consecutive frames.
+            //    Pauses rotation & zoom so raising your thumb never spins/shifts the scene.
+            const now = Date.now();
+            let detectedThumbsDir = 0;
+            let thumbsIdx = -1;
+            for (let h = 0; h < landmarksList.length; h++) {
+                const label = handednessList[h].label;
+                if (isThumbsUp(landmarksList[h])) {
+                    // MediaPipe reports mirrored camera perspective: 'Right' = user's left hand
+                    detectedThumbsDir = label === 'Right' ? -1 : (label === 'Left' ? 1 : 0);
+                    thumbsIdx = h;
+                    break;
                 }
             }
-        }
-    } else {
-        // No hand visible — keep expansion at last value so zoom stays
-        // User zooms out manually via scroll wheel
-        lastHandPos = null;          // reset so no jump on re-entry
-        smoothedWrist = null;          // reset so no jump on re-entry
-        // Coast with inertia, then decay to rest
-        handRotation.x += handVelocity.x;
-        handRotation.y += handVelocity.y;
-        handVelocity.x *= 0.92; // longer coast for natural feel
-        handVelocity.y *= 0.92;
+
+            drawWebcamOverlay(landmarksList, handednessList, thumbsIdx);
+
+            if (detectedThumbsDir !== 0) {
+                thumbsUpLastSeenTime = now;
+                lastHandPos = null;
+                smoothedHandPos = null;
+                handVelocity.x = 0;
+                handVelocity.y = 0;
+                if (thumbsUpArmed) {
+                    if (thumbsUpDir !== detectedThumbsDir) {
+                        thumbsUpDir = detectedThumbsDir;
+                        thumbsUpStartTime = now;
+                        thumbsUpFrames = 1;
+                    } else {
+                        thumbsUpFrames++;
+                        if (
+                            thumbsUpFrames >= THUMBS_UP_MIN_FRAMES &&
+                            now - thumbsUpStartTime >= THUMBS_UP_HOLD_MS &&
+                            now - lastSwitchTime >= THUMBS_UP_COOLDOWN_MS
+                        ) {
+                            focusedPlanetIdx = -1;
+                            focusTransition = 0;
+                            const nextIdx = (currentViewIndex + detectedThumbsDir + PLANET_VIEWS.length) % PLANET_VIEWS.length;
+                            if (PLANET_VIEWS[nextIdx].isSolarSystem) resetCameraState(true);
+                            switchView(nextIdx);
+                            lastSwitchTime = now;
+                            thumbsUpArmed = false;
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Release-to-rearm only after thumbs-up has been absent for the grace window
+            if (now - thumbsUpLastSeenTime >= THUMBS_UP_RELEASE_GRACE_MS) {
+                thumbsUpDir = 0;
+                thumbsUpStartTime = 0;
+                thumbsUpFrames = 0;
+                thumbsUpArmed = true;
+            }
+
+            // 2. Lock onto a consistent hand by handedness to avoid jumps when 2 hands are visible
+            let controlIdx = 0;
+            if (activeHandLabel !== null) {
+                const matchIdx = handednessList.findIndex((h) => h.label === activeHandLabel);
+                if (matchIdx >= 0 && matchIdx < landmarksList.length) {
+                    controlIdx = matchIdx;
+                } else {
+                    lastHandPos = null;
+                    smoothedHandPos = null;
+                    activeHandLabel = handednessList[0].label;
+                }
+            } else {
+                activeHandLabel = handednessList[0].label;
+            }
+
+            const landmarks = landmarksList[controlIdx];
+            const { palmSize, center } = getPalmMetrics(landmarks);
+
+            // 3. Scale-invariant thumb-index pinch zoom (moves camera ONLY, never shifts orbits)
+            const pinchDistance = Math.hypot(landmarks[4].x - landmarks[8].x, landmarks[4].y - landmarks[8].y);
+            const normPinch = pinchDistance / palmSize;
+            const rawExpansion = Math.max(0, Math.min(2.2, (normPinch - 0.35) * 1.9));
+            const isActivelyPinching = Math.abs(rawExpansion - smoothedExpansion) > 0.08;
+            smoothedExpansion += (rawExpansion - smoothedExpansion) * (isMobile ? 0.45 : 0.60);
+            expansionFactor = smoothedExpansion;
+
+            // 4. Smooth palm-center delta rotation — pause while actively pinching so zooming
+            //    never rotates or shifts planets sideways.
+            if (isActivelyPinching) {
+                lastHandPos = { x: center.x, y: center.y };
+                smoothedHandPos = { x: center.x, y: center.y };
+                handVelocity.x = 0;
+                handVelocity.y = 0;
+                return;
+            }
+
+            if (smoothedHandPos === null) {
+                smoothedHandPos = { x: center.x, y: center.y };
+            } else {
+                smoothedHandPos.x += (center.x - smoothedHandPos.x) * handEmaAlpha;
+                smoothedHandPos.y += (center.y - smoothedHandPos.y) * handEmaAlpha;
+            }
+
+            if (lastHandPos !== null) {
+                const rawDx = smoothedHandPos.y - lastHandPos.y;    // vertical move   -> X tilt
+                const rawDy = -(smoothedHandPos.x - lastHandPos.x); // mirrored horiz  -> Y spin
+                if (Math.hypot(rawDx, rawDy) <= handMaxDelta) {
+                    if (Math.abs(rawDx) > handDeadZone) {
+                        const delta = rawDx * handSensitivity;
+                        handRotation.x += delta;
+                        const vx = handVelocity.x * 0.5 + delta * 0.5;
+                        handVelocity.x = Math.sign(vx) * Math.min(Math.abs(vx), handMaxVelocity);
+                    } else {
+                        handVelocity.x *= 0.78;
+                    }
+                    if (Math.abs(rawDy) > handDeadZone) {
+                        const delta = rawDy * handSensitivity;
+                        handRotation.y += delta;
+                        const vy = handVelocity.y * 0.5 + delta * 0.5;
+                        handVelocity.y = Math.sign(vy) * Math.min(Math.abs(vy), handMaxVelocity);
+                    } else {
+                        handVelocity.y *= 0.78;
+                    }
+                }
+            }
+            lastHandPos = { x: smoothedHandPos.x, y: smoothedHandPos.y };
+        });
+
+        cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                if (cameraEnabled && hands) {
+                    await hands.send({ image: videoElement });
+                }
+            },
+            width: isMobile ? 320 : 640,
+            height: isMobile ? 240 : 480,
+            facingMode: 'user'
+        });
+        handTrackingInitialized = true;
     }
-});
 
-// Initialize camera and hand tracking on all devices
-const cameraUtils = new Camera(videoElement, {
-    onFrame: async () => { await hands.send({ image: videoElement }); },
-    width: isMobile ? 176 : 320,
-    height: isMobile ? 144 : 240,
-    facingMode: 'user'
-});
-cameraUtils.start();
+    const startPromise = cameraUtils.start();
+    if (startPromise && typeof startPromise.catch === 'function') {
+        startPromise.catch(() => {
+            cameraEnabled = false;
+            cameraToggleBtn.textContent = 'Camera: Off';
+            cameraToggleBtn.classList.add('active');
+            videoElement.classList.add('hidden');
+            hideLoadingOverlay();
+            setCameraStatus('No camera · Mouse / touch active');
+        });
+    }
+}
 
-// --- 10. ANIMATION LOOP ---
+switchView(0);
+startHandTracking();
+
+setTimeout(() => {
+    if (!loadingEl.classList.contains('hidden')) {
+        hideLoadingOverlay();
+        if (cameraEnabled) setCameraStatus('Waiting for camera · Mouse active');
+    }
+}, 6000);
+
+// --- 13. ANIMATION LOOP ---
+// Planet, moon, and ring particles NEVER change size, color, brightness, or sphere radius
+// while zooming or not zooming — only camera distance (and optional orbit spacing) moves.
 const clock = new THREE.Clock();
-let frameCount = 0;
 let prevTime = 0;
+let ambientTime = 0;
+const tempVec = new THREE.Vector3();
 
 function animate() {
     requestAnimationFrame(animate);
     const time = clock.getElapsedTime();
-    // Delta time: capped at 50ms to absorb tab-switch / first-frame spikes
+    ambientTime = time;
     const deltaTime = prevTime === 0 ? 1 / 60 : Math.min(time - prevTime, 0.05);
     prevTime = time;
-    frameCount++;
-    // Slow-changing elements (stars, belts) throttled to every 2nd frame (~30Hz
-    // update rate) — imperceptible, cuts per-frame particle trig work by ~50%.
-    const isHeavyFrame = (frameCount % 2 === 0);
 
-    // Compute zoomFactor based on camera distance AND hand expansion to trigger 3D zoom details
-    const defaultCamZ = isMobile ? 520 : 450;
-    const cameraZoomFactor = Math.max(0, Math.min(1, (defaultCamZ - camera.position.z) / (defaultCamZ - 70)));
-    // Hand expansion also contributes to zoom (expansionFactor 0-5 maps to 0-1)
-    const handZoomFactor = Math.max(0, Math.min(1, expansionFactor / 2.5));
-    // Use whichever zoom source is stronger
-    const zoomFactor = Math.max(cameraZoomFactor, handZoomFactor);
+    sharedUniforms.uTime.value = time;
 
-    // Update planet orbits in solar system view
+    if (lastHandPos === null && !isMouseDragging) {
+        handRotation.x += handVelocity.x;
+        handRotation.y += handVelocity.y;
+        handVelocity.x *= 0.92;
+        handVelocity.y *= 0.92;
+    }
+
+    const activeExpansion = Math.max(expansionFactor, touchExpansion);
+    const isFocusActive = isSolarSystemView && focusedPlanetIdx >= 0 && focusTransition > FOCUS_ACTIVE_THRESHOLD;
+    // Keep orbit positions fixed during zoom — zooming moves ONLY the camera, never shifts planets.
+    const orbitScale = 1.0;
+
     updateOrbits(deltaTime);
 
-    // Per-planet self-rotation in solar system view
-    if (isSolarSystemView && bodyRanges.length > 0) {
-        for (const range of bodyRanges) {
-            const b = range.bodyIdx;
-            if (b === 0) continue; // Sun handled separately with pulse
-            const spinSpeed = 0.05 + b * 0.008; // Increased self-rotation speed
-            const cosA = Math.cos(time * spinSpeed);
-            const sinA = Math.sin(time * spinSpeed);
-            const body = BODIES[b];
-            const a = orbitAngles[b];
-            const ox = Math.cos(a) * body.orbitR;
-            const oz = Math.sin(a) * body.orbitR;
-            const oy = Math.sin(a) * body.orbitR * Math.sin(body.inc || 0);
+    // --- Update Body Layer (Planets, Sun, Rings, Moons — exact positions, zero lag/distortion) ---
+    if (isSolarSystemView) {
+        orbitLinesGroup.scale.setScalar(orbitScale);
+        const ringRotAngle = time * 0.08;
 
-            // Focus-based growth: focused planet grows slightly, others stay normal
-            const isFocused = (focusedPlanetIdx === b);
-            const focusGrow = isFocused ? (1.0 + focusTransition * 0.15) : 1.0;
+        const moonCentersX = {};
+        const moonCentersY = {};
+        const moonCentersZ = {};
+        const moonCosS = {};
+        const moonSinS = {};
+        for (const moon of SOLAR_SYSTEM_MOONS) {
+            const pIdx = moon.parentIdx;
+            const mAngle = moonOrbitAnglesMap[moon.bodyId];
+            moonCentersX[moon.bodyId] = bodyPosX[pIdx] * orbitScale + Math.cos(mAngle) * moon.orbitR;
+            moonCentersY[moon.bodyId] = bodyPosY[pIdx] * orbitScale;
+            moonCentersZ[moon.bodyId] = bodyPosZ[pIdx] * orbitScale + Math.sin(mAngle) * moon.orbitR;
+            moonCosS[moon.bodyId] = Math.cos(time * moon.spinSpeed);
+            moonSinS[moon.bodyId] = Math.sin(time * moon.spinSpeed);
+        }
 
-            for (let idx = range.start; idx < range.end; idx++) {
-                const i3 = idx * 3;
-                // Skip ring particles (they have their own rotation logic)
-                if (particleBodyId[idx] === -5) continue;
+        for (let i = 0; i < activeBodyCount; i++) {
+            const i3 = i * 3;
+            const bid = bodyIds[i];
 
-                // Planet sphere growth when zoomed — only when NO planet is focused.
-                // When focused, the camera is already moved close by the focus system;
-                // growing the world-space sphere on top of perspective zoom double-compounds
-                // the effect and makes selected planets look huge when zoomed out.
-                const focusActive = focusedPlanetIdx >= 0 && focusTransition > 0.01;
-                let outL = 1.0;
-                if (!focusActive) {
-                    outL = 1.0 + zoomFactor * 0.6;
-                    outL = Math.min(outL, BODY_MAX_OUTL[b]);
-                    if (zoomFactor > 0.02) {
-                        // Terrain pop-out for surface detail on zoom
-                        const luma = baseColors[i3] * 0.3 + baseColors[i3 + 1] * 0.59 + baseColors[i3 + 2] * 0.11;
-                        outL += luma * zoomFactor * 0.15;
-                        outL = Math.min(outL, BODY_MAX_OUTL[b]);
-                    }
+            if (bid >= 0 && bid < BODIES.length) {
+                const cosA = bodyCosA[bid];
+                const sinA = bodySinA[bid];
+                const lx = bodyLocalOffsets[i3];
+                const ly = bodyLocalOffsets[i3 + 1];
+                const lz = bodyLocalOffsets[i3 + 2];
+                bodyPositions[i3] = bodyPosX[bid] * orbitScale + (lx * cosA - lz * sinA);
+                bodyPositions[i3 + 1] = bodyPosY[bid] * orbitScale + ly;
+                bodyPositions[i3 + 2] = bodyPosZ[bid] * orbitScale + (lx * sinA + lz * cosA);
+
+                if (bid > 0) {
+                    const nx = bodyLocalNormals[i3];
+                    const nz = bodyLocalNormals[i3 + 2];
+                    bodyNormals[i3] = nx * cosA - nz * sinA;
+                    bodyNormals[i3 + 1] = bodyLocalNormals[i3 + 1];
+                    bodyNormals[i3 + 2] = nx * sinA + nz * cosA;
                 }
-                // Apply focus growth (also capped)
-                outL *= focusGrow;
-                // Store for moon orbit scaling
-                bodyCurrentOutL[b] = outL;
+            } else if (bid === -5) {
+                const flatR = bodyBaseRadii[i];
+                const newAngle = bodyBaseAngles[i] + ringRotAngle;
+                const rotFlatX = Math.cos(newAngle) * flatR;
+                const rotFlatZ = Math.sin(newAngle) * flatR;
+                const flatY = bodyLocalOffsets[i3 + 1];
+                bodyPositions[i3] = bodyPosX[6] * orbitScale + rotFlatX;
+                bodyPositions[i3 + 1] = bodyPosY[6] * orbitScale + (flatY * SATURN_TILT_COS - rotFlatZ * SATURN_TILT_SIN);
+                bodyPositions[i3 + 2] = bodyPosZ[6] * orbitScale + (flatY * SATURN_TILT_SIN + rotFlatZ * SATURN_TILT_COS);
+            } else if (bid <= -6 && bid >= -38) {
+                const cosS = moonCosS[bid];
+                const sinS = moonSinS[bid];
+                const lx = bodyLocalOffsets[i3];
+                const lz = bodyLocalOffsets[i3 + 2];
+                bodyPositions[i3] = moonCentersX[bid] + (lx * cosS - lz * sinS);
+                bodyPositions[i3 + 1] = moonCentersY[bid] + bodyLocalOffsets[i3 + 1];
+                bodyPositions[i3 + 2] = moonCentersZ[bid] + (lx * sinS + lz * cosS);
 
-                // Full 3D rotation: spin around Y axis + tilt around X for proper sphere shape at any view angle
-                const lx0 = localOffsets[i3] * outL;
-                const ly0 = localOffsets[i3 + 1] * outL;
-                const lz0 = localOffsets[i3 + 2] * outL;
-                // Y-axis spin
-                const rx1 = lx0 * cosA - lz0 * sinA;
-                const rz1 = lx0 * sinA + lz0 * cosA;
-                basePositions[i3] = ox + rx1;
-                basePositions[i3 + 1] = oy + ly0;
-                basePositions[i3 + 2] = oz + rz1;
+                const nx = bodyLocalNormals[i3];
+                const nz = bodyLocalNormals[i3 + 2];
+                bodyNormals[i3] = nx * cosS - nz * sinS;
+                bodyNormals[i3 + 1] = bodyLocalNormals[i3 + 1];
+                bodyNormals[i3 + 2] = nx * sinS + nz * cosS;
             }
         }
-    }
-
-    // Sun gentle pulsation + self-rotation in solar system view
-    if (isSolarSystemView && bodyRanges.length > 0) {
-        const sunRange = bodyRanges[0];
-        const pulse = Math.sin(time * 2) * 0.025 + 1.01; // Gentle size pulsation
-        const sunFocused = (focusedPlanetIdx === 0);
-        const sunFocusGrow = sunFocused ? (1.0 + focusTransition * 0.15) : 1.0;
-        const sunSpin = time * 0.03; // Slow self-rotation
-        const sunCosA = Math.cos(sunSpin);
-        const sunSinA = Math.sin(sunSpin);
-        // When any focus is active, skip zoomFactor-driven sphere expansion for the same
-        // reason as planets — camera is already positioned close, no world-space growth needed.
-        const sunFocusActive = focusedPlanetIdx >= 0 && focusTransition > 0.01;
-        for (let idx = sunRange.start; idx < sunRange.end; idx++) {
-            const i3 = idx * 3;
-            // Sun grows very little — capped to never cover Mercury orbit
-            let outL = pulse;
-            if (!sunFocusActive && zoomFactor > 0.02) {
-                const luma = baseColors[i3] * 0.3 + baseColors[i3 + 1] * 0.59 + baseColors[i3 + 2] * 0.11;
-                outL += luma * zoomFactor * 0.15;
-            }
-            outL = Math.min(outL, BODY_MAX_OUTL[0]);
-            outL *= sunFocusGrow;
-            bodyCurrentOutL[0] = outL;
-            // Full 3D rotation for Sun sphere
-            const lx0 = localOffsets[i3] * outL;
-            const ly0 = localOffsets[i3 + 1] * outL;
-            const lz0 = localOffsets[i3 + 2] * outL;
-            basePositions[i3] = lx0 * sunCosA - lz0 * sunSinA;
-            basePositions[i3 + 1] = ly0;
-            basePositions[i3 + 2] = lx0 * sunSinA + lz0 * sunCosA;
-        }
-    }
-
-    // Animate moons orbiting in individual planet view
-    if (!isSolarSystemView && currentPlanetViewMoons.length > 0) {
+        bodyGeometry.attributes.position.needsUpdate = true;
+        bodyGeometry.attributes.aNormal.needsUpdate = true;
+    } else if (currentPlanetViewMoons.length > 0) {
+        // Detail view: main planet particles never move/explode on zoom; only moons orbit cleanly
+        const dtScale = Math.min(deltaTime * 60, 3);
         for (let m = 0; m < currentPlanetViewMoons.length; m++) {
             const moonData = currentPlanetViewMoons[m];
-            // Update orbit angle — delta-time scaled so speed is frame-rate independent
-            planetViewMoonAngles[m] += moonData.speed * 0.008 * Math.min(deltaTime * 60, 3);
+            planetViewMoonAngles[m] += moonData.speed * 0.008 * dtScale;
             const angle = planetViewMoonAngles[m];
-            const moonCenterX = Math.cos(angle) * moonData.orbitR;
-            const moonCenterZ = Math.sin(angle) * moonData.orbitR;
-
-            // Update all particles belonging to this moon
-            for (let idx = moonData.startIdx; idx < moonData.endIdx; idx++) {
-                const i3 = idx * 3;
-                let outL = 1.0;
-                if (zoomFactor > 0.02) {
-                    const luma = baseColors[i3] * 0.3 + baseColors[i3 + 1] * 0.59 + baseColors[i3 + 2] * 0.11;
-                    outL += (luma - 0.3) * zoomFactor * 0.3;
-                }
-                basePositions[i3] = moonCenterX + localOffsets[i3] * outL;
-                basePositions[i3 + 1] = localOffsets[i3 + 1] * outL;
-                basePositions[i3 + 2] = moonCenterZ + localOffsets[i3 + 2] * outL;
-            }
-        }
-    }
-
-    // === BRIGHTNESS: gently compensate for camera distance so perceived brightness stays consistent ===
-    // When a planet is focused the camera is intentionally close; we anchor the brightness reference
-    // to that nominal focus distance so zooming in/out while focused doesn't shift the whole scene's
-    // brightness. Without this, a focused close camera triggers a large brightness spike.
-    const isFocusMode = focusedPlanetIdx >= 0 && focusTransition > 0.3;
-    // Use the actual camera Z normally, but floor it at the focus camera distance when focused
-    // so brightness doesn't climb as the user scrolls in toward the selected planet.
-    const nominalFocusDist = isFocusMode ? (FOCUS_CAM_DISTANCE + BODIES[focusedPlanetIdx].r * 5) : 0;
-    const effectiveCamZ = isFocusMode ? Math.max(camera.position.z, nominalFocusDist * 0.8) : camera.position.z;
-    const camRatio = Math.max(0.15, effectiveCamZ / defaultCamZ);
-    // Power 0.22 gives gentle correction: ~1.0 at default, ~1.13 at mid zoom, ~1.22 at full close zoom.
-    // Cap at 1.25 so colours never blow out — lower cap when focused to avoid scene-wide brightness spike.
-    const brightCap = isFocusMode ? 1.1 : 1.25;
-    const zoomBrightComp = Math.min(brightCap, Math.pow(1.0 / camRatio, 0.22));
-
-    const hasFocus = focusedPlanetIdx >= 0 && focusTransition > 0.01;
-    if (isSolarSystemView) {
-        // Planets & bodies — apply zoom-brightness compensation to keep perceived brightness constant
-        for (const range of bodyRanges) {
-            for (let idx = range.start; idx < range.end; idx++) {
-                const i3 = idx * 3;
-                if (particleBodyId[idx] === -4) continue;
-                colors[i3]     = baseColors[i3]     * zoomBrightComp;
-                colors[i3 + 1] = baseColors[i3 + 1] * zoomBrightComp;
-                colors[i3 + 2] = baseColors[i3 + 2] * zoomBrightComp;
-            }
-        }
-        // Moons and Saturn's rings — same compensation
-        for (let i = 0; i < PARTICLE_COUNT; i++) {
-            const bid = particleBodyId[i];
-            if (bid === -5 || (bid <= -6 && bid >= -38)) {
+            const mcx = Math.cos(angle) * moonData.orbitR;
+            const mcz = Math.sin(angle) * moonData.orbitR;
+            for (let i = moonData.startIdx; i < moonData.endIdx; i++) {
                 const i3 = i * 3;
-                colors[i3]     = baseColors[i3]     * zoomBrightComp;
-                colors[i3 + 1] = baseColors[i3 + 1] * zoomBrightComp;
-                colors[i3 + 2] = baseColors[i3 + 2] * zoomBrightComp;
+                bodyPositions[i3] = mcx + bodyLocalOffsets[i3];
+                bodyPositions[i3 + 1] = bodyLocalOffsets[i3 + 1];
+                bodyPositions[i3 + 2] = mcz + bodyLocalOffsets[i3 + 2];
             }
         }
-        geometry.attributes.color.needsUpdate = true;
+        bodyGeometry.attributes.position.needsUpdate = true;
     }
 
-    // Realistic star twinkling effect - each star twinkles at its own frequency
-    const sizeArr = geometry.attributes.size.array;
-    if (isSolarSystemView) {
-        for (let i = 0; i < PARTICLE_COUNT; i++) {
-            const i3 = i * 3;
+    // --- Update Glow Layer (Belts, Wandering Stars, Twinkling Starfield) ---
+    for (let i = 0; i < activeGlowCount; i++) {
+        const i3 = i * 3;
+        const bid = glowIds[i];
 
-            // Star twinkling — every 2nd frame (30Hz, imperceptible for slow sparkle)
-            if (isHeavyFrame && particleBodyId[i] === -4) {
-                // Each star has unique twinkle speed and phase
-                const speed1 = 2.0 + (i % 7) * 0.5;
-                const speed2 = 3.0 + (i % 5) * 0.7;
-                const phase = i * 17.3;
-                // Combine two sine waves for realistic irregular twinkle
-                const tw = 0.75 + Math.sin(time * speed1 + phase) * 0.18 + Math.sin(time * speed2 + phase * 0.7) * 0.12;
-                // Natural star brightness with twinkling
-                const baseBright = sizeArr[i] > 4.5 ? 3.8 : (sizeArr[i] > 2.8 ? 2.5 : 1.5);
-                colors[i3] = baseBright * tw;
-                colors[i3 + 1] = baseBright * tw * 0.95;
-                colors[i3 + 2] = baseBright * tw * 1.05;
-
-                // Subtle star drift movement (very slow rotation around center)
-                const driftSpeed = 0.001 + (i % 11) * 0.0001;
-                const driftAngle = time * driftSpeed + phase;
-                const radius = Math.sqrt(localOffsets[i3] * localOffsets[i3] + localOffsets[i3 + 2] * localOffsets[i3 + 2]);
-                basePositions[i3] = Math.cos(driftAngle) * radius;
-                basePositions[i3 + 2] = Math.sin(driftAngle) * radius;
-                // Keep Y position with slight wave
-                basePositions[i3 + 1] = localOffsets[i3 + 1] + Math.sin(time * 0.2 + phase) * 0.5;
+        if (isSolarSystemView) {
+            if (bid === -2) {
+                const angle = glowBaseAngles[i] + time * (0.008 + (i % 13) * 0.002);
+                const radius = glowBaseRadii[i] * orbitScale;
+                glowPositions[i3] = Math.cos(angle) * radius;
+                glowPositions[i3 + 1] = glowLocalOffsets[i3 + 1] + Math.sin(time * 0.5 + glowPhases[i]) * 1.5;
+                glowPositions[i3 + 2] = Math.sin(angle) * radius;
+            } else if (bid === -3) {
+                const angle = glowBaseAngles[i] + time * (0.003 + (i % 17) * 0.001);
+                const radius = glowBaseRadii[i] * orbitScale;
+                glowPositions[i3] = Math.cos(angle) * radius;
+                glowPositions[i3 + 1] = glowLocalOffsets[i3 + 1] + Math.sin(time * 0.3 + glowPhases[i]) * 2.0;
+                glowPositions[i3 + 2] = Math.sin(angle) * radius;
+            } else if (bid === -42) {
+                const angle = glowBaseAngles[i] + time * (0.015 + (i % 19) * 0.004);
+                const curR = glowBaseRadii[i] * (1 + Math.sin(time * 0.4 + glowPhases[i]) * 0.12);
+                glowPositions[i3] = Math.cos(angle) * curR;
+                glowPositions[i3 + 1] = glowLocalOffsets[i3 + 1] + Math.sin(time * 0.7 + glowPhases[i]) * 8.0;
+                glowPositions[i3 + 2] = Math.sin(angle) * curR;
+            } else if (bid === -4) {
+                const angle = glowBaseAngles[i] + time * (0.0008 + (i % 11) * 0.0001);
+                const radius = glowBaseRadii[i];
+                glowPositions[i3] = Math.cos(angle) * radius;
+                glowPositions[i3 + 1] = glowLocalOffsets[i3 + 1] + Math.sin(time * 0.2 + glowPhases[i]) * 0.5;
+                glowPositions[i3 + 2] = Math.sin(angle) * radius;
             }
-
-            // Boost planet/moon particle sizes when zoomed for solid 3D detail
-            const bid = particleBodyId[i];
-            if (bid >= 0 && bid < 9) {
-                // Planet body particles — mild growth when zoomed to show detail
-                sizeArr[i] = 1.0 + zoomFactor * 0.6;
-            } else if (bid === -5) {
-                // Saturn ring particles
-                sizeArr[i] = 0.8 + zoomFactor * 0.5;
-            } else if (bid <= -6 && bid >= -38) {
-                // Moon particles
-                sizeArr[i] = 0.8 + zoomFactor * 0.6;
-            } else if (bid === -2 || bid === -3) {
-                // Belt particles
-                sizeArr[i] = sizeArr[i] * (1.0 + zoomFactor * 0.3);
-            }
-
-            // Main Asteroid Belt movement — every 2nd frame
-            if (isHeavyFrame && particleBodyId[i] === -2) {
-                const orbitSpeed = 0.008 + (i % 13) * 0.002; // varied speeds
-                const phase = i * 23.7;
-                const angle = time * orbitSpeed + phase;
-                const radius = Math.sqrt(localOffsets[i3] * localOffsets[i3] + localOffsets[i3 + 2] * localOffsets[i3 + 2]);
-                basePositions[i3] = Math.cos(angle) * radius;
-                basePositions[i3 + 2] = Math.sin(angle) * radius;
-                // Slight vertical oscillation
-                basePositions[i3 + 1] = localOffsets[i3 + 1] + Math.sin(time * 0.5 + phase) * 1.5;
-            }
-
-            // Kuiper Belt movement — every 2nd frame (moves even slower)
-            if (isHeavyFrame && particleBodyId[i] === -3) {
-                const orbitSpeed = 0.003 + (i % 17) * 0.001; // slower than main belt
-                const phase = i * 31.4;
-                const angle = time * orbitSpeed + phase;
-                const radius = Math.sqrt(localOffsets[i3] * localOffsets[i3] + localOffsets[i3 + 2] * localOffsets[i3 + 2]);
-                basePositions[i3] = Math.cos(angle) * radius;
-                basePositions[i3 + 2] = Math.sin(angle) * radius;
-                // Slight vertical oscillation
-                basePositions[i3 + 1] = localOffsets[i3 + 1] + Math.sin(time * 0.3 + phase) * 2.0;
-            }
-
-            // Wandering stars — every 2nd frame
-            if (isHeavyFrame && particleBodyId[i] === -42) {
-                const orbitRadius = Math.sqrt(localOffsets[i3] * localOffsets[i3] + localOffsets[i3 + 2] * localOffsets[i3 + 2]);
-                const baseAngle = Math.atan2(localOffsets[i3 + 2], localOffsets[i3]);
-                // Each wandering star has its own speed — some fast, some slow
-                const orbitSpeed = 0.015 + (i % 19) * 0.004;
-                const wanderPhase = i * 13.7;
-                const angle = baseAngle + time * orbitSpeed;
-                // Slight radial oscillation for elliptical feel
-                const radOsc = Math.sin(time * 0.4 + wanderPhase) * orbitRadius * 0.12;
-                const curR = orbitRadius + radOsc;
-                basePositions[i3] = Math.cos(angle) * curR;
-                basePositions[i3 + 2] = Math.sin(angle) * curR;
-                // Vertical bobbing
-                basePositions[i3 + 1] = localOffsets[i3 + 1] + Math.sin(time * 0.7 + wanderPhase) * 8.0;
-
-                // Bright pulsing glow for wandering stars
-                const pulseBright = 0.8 + Math.sin(time * 3.0 + wanderPhase) * 0.2;
-                colors[i3] = baseColors[i3] * pulseBright;
-                colors[i3 + 1] = baseColors[i3 + 1] * pulseBright;
-                colors[i3 + 2] = baseColors[i3 + 2] * pulseBright;
-            }
-
-            // Saturn's rings rotation with 26.7 deg tilt
-            if (particleBodyId[i] === -5) {
-                const saturnAngle = orbitAngles[6];
-                const saturnX = Math.cos(saturnAngle) * BODIES[6].orbitR;
-                const saturnZ = Math.sin(saturnAngle) * BODIES[6].orbitR;
-                const saturnY = Math.sin(saturnAngle) * BODIES[6].orbitR * Math.sin(BODIES[6].inc || 0);
-
-                // Rotate in the FLAT ring plane first — rings grow with planet, capped
-                const saturnFocused = (focusedPlanetIdx === 6);
-                const ringFocusGrow = saturnFocused ? (1.0 + focusTransition * 0.3) : 1.0;
-                const ringGrow = Math.min(1.0 + zoomFactor * 0.6, BODY_MAX_OUTL[6]) * ringFocusGrow;
-                const flatRadius = Math.sqrt(localOffsets[i3] * localOffsets[i3] + localOffsets[i3 + 2] * localOffsets[i3 + 2]) * ringGrow;
-                const flatBaseAngle = Math.atan2(localOffsets[i3 + 2], localOffsets[i3]);
-                const ringRotSpeed = 0.08;
-                const newFlatAngle = flatBaseAngle + time * ringRotSpeed;
-                const rotFlatX = Math.cos(newFlatAngle) * flatRadius;
-                const rotFlatZ = Math.sin(newFlatAngle) * flatRadius;
-                const flatY = localOffsets[i3 + 1] * ringGrow;
-
-                // Apply Saturn's 26.7 deg axial tilt (rotation around X axis)
-                const SATURN_TILT = 0.466; // 26.7 degrees in radians
-                const cosT = Math.cos(SATURN_TILT);
-                const sinT = Math.sin(SATURN_TILT);
-                const tiltedY = flatY * cosT - rotFlatZ * sinT;
-                const tiltedZ = flatY * sinT + rotFlatZ * cosT;
-
-                basePositions[i3] = saturnX + rotFlatX;
-                basePositions[i3 + 1] = saturnY + tiltedY;
-                basePositions[i3 + 2] = saturnZ + tiltedZ;
-            }
-
-            // === ALL MOONS — data-driven animation (proper 3D orbits) ===
-            // localOffsets stores sphere-only offset, so:
-            //   finalPos = parentPlanetPos + moonOrbitPos(currentAngle) + rotatedSphereOffset
-            // This keeps every moon as a perfect 3D sphere at all viewing angles.
-            const bodyId = particleBodyId[i];
-            if (bodyId <= -6 && bodyId >= -38) {
-                const moon = moonDataByBodyId[bodyId];
-                if (moon) {
-                    const parentBody = BODIES[moon.parentIdx];
-                    const parentAngle = orbitAngles[moon.parentIdx];
-                    const parentX = Math.cos(parentAngle) * parentBody.orbitR;
-                    const parentZ = Math.sin(parentAngle) * parentBody.orbitR;
-
-                    const mAngle = moonOrbitAnglesMap[moon.bodyId];
-
-                    // Self-rotation: rotate sphere offset around Y axis
-                    const cosS = Math.cos(time * moon.spinSpeed);
-                    const sinS = Math.sin(time * moon.spinSpeed);
-
-                    // Moon sphere growth when zoomed — gentle like planets
-                    // Moons of focused planet also grow
-                    const moonParentFocused = (focusedPlanetIdx === moon.parentIdx);
-                    const moonFocusGrow = moonParentFocused ? (1.0 + focusTransition * 0.5) : 1.0;
-                    let outL = (1.0 + zoomFactor * 0.5) * moonFocusGrow;
-                    if (zoomFactor > 0.02) {
-                        const luma = baseColors[i3] * 0.3 + baseColors[i3 + 1] * 0.59 + baseColors[i3 + 2] * 0.11;
-                        outL += luma * zoomFactor * 0.15;
-                    }
-
-                    // Scale moon orbit radius by parent planet's growth so moon stays OUTSIDE planet
-                    const parentOutL = bodyCurrentOutL[moon.parentIdx] || 1.0;
-                    const scaledOrbitR = moon.orbitR * parentOutL;
-                    const moonCX = Math.cos(mAngle) * scaledOrbitR;
-                    const moonCZ = Math.sin(mAngle) * scaledOrbitR;
-
-                    const slx = localOffsets[i3] * outL;
-                    const slz = localOffsets[i3 + 2] * outL;
-                    const rx = slx * cosS - slz * sinS;
-                    const rz = slx * sinS + slz * cosS;
-
-                    basePositions[i3] = parentX + moonCX + rx;
-                    basePositions[i3 + 1] = localOffsets[i3 + 1] * outL;
-                    basePositions[i3 + 2] = parentZ + moonCZ + rz;
-                }
-            }
+        } else if (bid === -4) {
+            const angle = glowBaseAngles[i] + time * (0.0008 + (i % 11) * 0.0001);
+            const radius = glowBaseRadii[i];
+            glowPositions[i3] = Math.cos(angle) * radius;
+            glowPositions[i3 + 1] = glowLocalOffsets[i3 + 1] + Math.sin(time * 0.2 + glowPhases[i]) * 0.5;
+            glowPositions[i3 + 2] = Math.sin(angle) * radius;
         }
-        geometry.attributes.color.needsUpdate = true;
     }
+    glowGeometry.attributes.position.needsUpdate = true;
 
-    // Star twinkling for planet views — same quality as solar system view
-    if (!isSolarSystemView) {
-        for (let i = 0; i < PARTICLE_COUNT; i++) {
-            if (particleBodyId[i] === -4) {
-                const i3 = i * 3;
-                const speed1 = 2.0 + (i % 7) * 0.5;
-                const speed2 = 3.0 + (i % 5) * 0.7;
-                const phase = i * 17.3;
-                const tw = 0.75 + Math.sin(time * speed1 + phase) * 0.18 + Math.sin(time * speed2 + phase * 0.7) * 0.12;
-                const baseBright = sizeArr[i] > 4.5 ? 3.8 : (sizeArr[i] > 2.8 ? 2.5 : 1.5);
-                colors[i3] = baseBright * tw;
-                colors[i3 + 1] = baseBright * tw * 0.95;
-                colors[i3 + 2] = baseBright * tw * 1.05;
-
-                // Subtle star drift
-                const driftSpeed = 0.001 + (i % 11) * 0.0001;
-                const driftAngle = time * driftSpeed + phase;
-                const radius = Math.sqrt(localOffsets[i3] * localOffsets[i3] + localOffsets[i3 + 2] * localOffsets[i3 + 2]);
-                basePositions[i3] = Math.cos(driftAngle) * radius;
-                basePositions[i3 + 2] = Math.sin(driftAngle) * radius;
-                basePositions[i3 + 1] = localOffsets[i3 + 1] + Math.sin(time * 0.2 + phase) * 0.5;
-            }
-        }
-        geometry.attributes.color.needsUpdate = true;
-    }
-
-    // Smooth camera zoom: pull back for solar system, closer for planets
-    // For planet views with moons, zoom out further to show the full moon system
+    // --- Camera Positioning (unified gesture zoom & framing across ALL views) ---
     let planetViewCamZ = isMobile ? 180 : 150;
     if (!isSolarSystemView) {
         const view = PLANET_VIEWS[currentViewIndex];
+        // Frame large moonless bodies like the Sun comfortably so rotation & zoom match other pages
+        planetViewCamZ = Math.max(planetViewCamZ, view.radius * (isMobile ? 4.4 : 3.8));
         if (view && view.moons && view.moons.length > 0) {
-            const farthestMoonOrbit = Math.max(...view.moons.map(m => m.orbitR + m.r));
+            const farthestMoonOrbit = Math.max(...view.moons.map((m) => m.orbitR + m.r));
             planetViewCamZ = Math.max(planetViewCamZ, farthestMoonOrbit * (isMobile ? 2.6 : 2.2));
         }
     }
-    const baseCamZ = isSolarSystemView ? (isMobile ? 520 : 450) : planetViewCamZ;
+    const baseCamZ = isSolarSystemView ? DEFAULT_SOLAR_CAM_Z : planetViewCamZ;
 
-    // --- PLANET FOCUS CAMERA ---
     if (isSolarSystemView && focusedPlanetIdx >= 0) {
-        // Smoothly transition to focused state
         focusTransition = Math.min(1, focusTransition + FOCUS_TRANSITION_SPEED);
         const center = getPlanetCenter(focusedPlanetIdx);
         if (center) {
-            // Transform planet center from particle system local space to world space
-            const worldPos = new THREE.Vector3(center.x, center.y, center.z);
-            worldPos.applyMatrix4(particleSystem.matrixWorld);
-            cameraTargetX = worldPos.x;
-            cameraTargetY = worldPos.y;
-            // Calculate zoom distance based on planet size + hand gesture
+            tempVec.set(center.x, center.y, center.z).applyMatrix4(particleSystem.matrixWorld);
+            cameraTargetX = tempVec.x;
+            cameraTargetY = tempVec.y;
             const planetR = BODIES[focusedPlanetIdx].r;
             const focusDist = FOCUS_CAM_DISTANCE + planetR * 5;
-            // Hand gesture (expansion) zooms toward focused planet — more responsive
-            const handFocusZoom = Math.min(expansionFactor * 35, 100);
-            // Give userZoomOffset FULL effect when focused so zoom-out actually moves the camera
-            // away from the selected planet. Previously it was dampened to 30% (1 - 0.7*focusT)
-            // which caused the camera to barely move, making the planet appear stuck-large.
-            const targetCamZ = baseCamZ * (1 - focusTransition) + (worldPos.z + focusDist - handFocusZoom) * focusTransition + userZoomOffset;
+            const handFocusZoom = Math.min(activeExpansion * 35, 100);
+            const rawTargetCamZ = baseCamZ * (1 - focusTransition) + (tempVec.z + focusDist - handFocusZoom) * focusTransition + userZoomOffset;
+            const minSafeZ = tempVec.z + planetR * 2.2 + 12;
+            const targetCamZ = Math.max(minSafeZ, rawTargetCamZ);
+
             camera.position.z += (targetCamZ - camera.position.z) * 0.08;
-            // Smooth camera X/Y to look at focused planet — faster tracking
             camera.position.x += (cameraTargetX * focusTransition - camera.position.x) * 0.06;
             camera.position.y += (cameraTargetY * focusTransition - camera.position.y) * 0.06;
-            // Update planet name display
-            document.getElementById('planet-name').innerText = BODIES[focusedPlanetIdx].name;
+
+            const focusedBody = BODIES[focusedPlanetIdx];
+            setTitleTheme(focusedBody.name, focusedBody.accent, 'Focused · Double-click for detail view · Esc to zoom out');
         }
     } else {
-        // Unfocusing: smoothly return to full solar system view
-        if (focusTransition > 0.001) {
-            focusTransition = Math.max(0, focusTransition - FOCUS_TRANSITION_SPEED);
-        } else {
-            focusTransition = 0;
-        }
-        const targetCamZ = Math.max(10, baseCamZ + userZoomOffset);
-        camera.position.z += (targetCamZ - camera.position.z) * 0.18;
+        focusTransition = focusTransition > 0.001 ? Math.max(0, focusTransition - FOCUS_TRANSITION_SPEED) : 0;
+        // Proportional pinch zoom on ALL pages (Solar System, Sun, and every planet view)
+        const handZoomRatio = Math.min(activeExpansion / 2.2, 1.0) * 0.62;
+        const gestureHandZoom = baseCamZ * handZoomRatio;
+        const minCamZ = isSolarSystemView ? 110 : (PLANET_VIEWS[currentViewIndex].radius * 1.65);
+        const targetCamZ = Math.max(minCamZ, baseCamZ + userZoomOffset - gestureHandZoom);
+        camera.position.z += (targetCamZ - camera.position.z) * 0.28;
         camera.position.x += (0 - camera.position.x) * 0.12;
         camera.position.y += (0 - camera.position.y) * 0.12;
-        if (isSolarSystemView && focusTransition < 0.01) {
-            document.getElementById('planet-name').innerText = "Solar System";
+        if (isSolarSystemView && focusTransition < FOCUS_ACTIVE_THRESHOLD) {
+            setTitleTheme('Solar System', '#ffaa44', 'Drag to rotate · Scroll to zoom · Double-click a planet');
         }
     }
 
-    // Hand tracking controls rotation on all devices (same as desktop)
-    const activeRotationX = handRotation.x;
-    const activeRotationY = handRotation.y;
-    const activeExpansion = expansionFactor;
-
-    // Smooth rotation + base tilt for solar system orbital view
-    const baseTiltX = isSolarSystemView ? -0.55 : 0; // Default tilt when no hand rotation applied
-    // Solar system: SNAP both axes directly every frame (no lerp).
-    // Lerp caused visible lag/drift especially on up-down (X axis) hand movement.
-    if (isSolarSystemView) {
-        particleSystem.rotation.x = activeRotationX + baseTiltX;
-        particleSystem.rotation.y = activeRotationY;
-    } else {
-        particleSystem.rotation.x += ((activeRotationX + baseTiltX) - particleSystem.rotation.x) * 0.14;
-        particleSystem.rotation.y += (activeRotationY - particleSystem.rotation.y) * 0.14;
+    // --- Scene Rotation (identical smooth lerp across ALL pages, including Solar System & Sun) ---
+    const baseTiltX = isSolarSystemView ? DEFAULT_SOLAR_TILT_X : 0;
+    if (!isFocusActive) {
+        ambientSpinY += deltaTime * (isSolarSystemView ? 0.035 : 0.08);
     }
+    const targetRotX = handRotation.x + baseTiltX;
+    const targetRotY = handRotation.y + ambientSpinY;
+    particleSystem.rotation.x += (targetRotX - particleSystem.rotation.x) * 0.28;
+    particleSystem.rotation.y += (targetRotY - particleSystem.rotation.y) * 0.28;
 
-    // Always add a slow ambient spin
-    particleSystem.rotation.y += 0.008; // Increased ambient spin
-
-    // Dynamic particle size — scale with camera distance so particles maintain
-    // consistent apparent size at all zoom levels (no giant blobs when close).
-    // camDistScale < 1 when zoomed in, > 1 when zoomed out.
-    const camDistScale = Math.max(0.45, Math.sqrt(Math.max(10, camera.position.z) / 450));
-
-    if (isSolarSystemView) {
-        // Bloom: mild increase when zoomed, Sun always glows, planets keep their shape
-        bloomPass.threshold = Math.max(0.40, 0.55 - zoomFactor * 0.10);
-        const focusBloom = hasFocus ? focusTransition * 0.05 : 0;
-        bloomPass.strength = 0.55 + zoomFactor * 0.15 + focusBloom;
-        bloomPass.radius = 0.25 + zoomFactor * 0.05;
-        // Particle size: mild increase when zoomed — enough to fill, not blob
-        const zoomSizeAdj = 1.0 + zoomFactor * 0.5;
-        if (activeExpansion < 0.01) {
-            material.size = 1.8 * camDistScale * zoomSizeAdj;
-        } else {
-            const ramp = Math.min(activeExpansion / 0.5, 1.0);
-            const shrink = Math.max(0, (activeExpansion - 0.5) * 0.55);
-            material.size = (1.8 + ramp * 0.8 - shrink) * camDistScale * zoomSizeAdj;
-        }
-    } else {
-        // Planet view: mild bloom so planet stays sharp with visible colors
-        bloomPass.strength = 0.35 + zoomFactor * 0.15;
-        bloomPass.threshold = 0.65;
-        // Particle size: mild increase for detail when zoomed
-        const pointScale = 1.0 + zoomFactor * 0.4;
-        const baseSize = 1.8 + (activeExpansion * 0.5);
-        const detailBoost = activeExpansion > 0.3 ? Math.min(activeExpansion * 0.4, 0.8) : 0;
-        material.size = (baseSize + detailBoost) * camDistScale * pointScale;
-    }
-
-    const pos = geometry.attributes.position.array;
-
-    for (let i = 0; i < PARTICLE_COUNT; i++) {
-        const i3 = i * 3;
-
-        const vx = basePositions[i3];
-        const vy = basePositions[i3 + 1];
-        const vz = basePositions[i3 + 2];
-
-        let targetX, targetY, targetZ;
-
-        if (isSolarSystemView && activeExpansion > 0.01) {
-            // When focused on a planet, DON'T spread orbits — gesture only zooms camera
-            // When not focused, spread orbits outward as before
-            const isFocusActive = focusedPlanetIdx >= 0 && focusTransition > 0.3;
-            const expansionForSpread = isFocusActive ? 0 : activeExpansion;
-            const bodyId = particleBodyId[i];
-
-            if (bodyId >= 0 && bodyId < BODIES.length) {
-                // Planet particles: scale orbit centre + gently grow local sphere for zoom detail
-                const localX = localOffsets[i3];
-                const localY = localOffsets[i3 + 1];
-                const localZ = localOffsets[i3 + 2];
-
-                // Compute orbit centre from orbital parameters rather than vx-localX.
-                // basePositions already has self-rotation applied, so vx-localX is NOT
-                // the orbit centre — it produces a wrong (non-zero) value for the Sun
-                // and a slightly-off value for rotating planets, distorting the sphere.
-                const a = orbitAngles[bodyId];
-                const bd = BODIES[bodyId];
-                const orbitCenterX = Math.cos(a) * bd.orbitR;
-                const orbitCenterY = Math.sin(a) * bd.orbitR * Math.sin(bd.inc || 0);
-                const orbitCenterZ = Math.sin(a) * bd.orbitR;
-
-                // Spread orbits outward with expansion (disabled when focused)
-                const orbitScale = 1 + expansionForSpread * 1.5;
-                // Gentle planet sphere growth — just enough to see detail, not overlap orbits
-                const localScale = 1 + expansionForSpread * 0.5;
-
-                targetX = orbitCenterX * orbitScale + localX * localScale;
-                targetY = orbitCenterY * orbitScale + localY * localScale;
-                targetZ = orbitCenterZ * orbitScale + localZ * localScale;
-            } else if (bodyId === -1) {
-                // Orbit ring lines: scale radius AND inclination Y for correct tilted orbits
-                const orbitalRadius = Math.sqrt(vx * vx + vz * vz);
-                const angle = Math.atan2(vz, vx);
-                const orbitScale = 1 + expansionForSpread * 1.5;
-                targetX = Math.cos(angle) * orbitalRadius * orbitScale;
-                targetY = vy * orbitScale;
-                targetZ = Math.sin(angle) * orbitalRadius * orbitScale;
-            } else if (bodyId === -2 || bodyId === -3) {
-                // Asteroid and Kuiper belts - scale radially like orbits
-                const orbitalRadius = Math.sqrt(vx * vx + vz * vz);
-                const angle = Math.atan2(vz, vx);
-                const scaledRadius = orbitalRadius * (1 + expansionForSpread * 1.5);
-                targetX = Math.cos(angle) * scaledRadius;
-                targetY = vy + (vy * 0.2 * expansionForSpread);
-                targetZ = Math.sin(angle) * scaledRadius;
-            } else if (bodyId <= -5) {
-                // Saturn's rings (bodyId -5) and ALL moons (bodyId -6 to -38):
-                //
-                // The broken approach was: scaledRadius = sqrt(vx²+vz²) * scale
-                // That mixed the parent planet's orbit distance with the moon's local
-                // offset, so every particle in the same moon had a different scale
-                // factor — making spheres look flat, tilted, or displaced at any
-                // orbit angle.
-                //
-                // Correct approach: localOffsets already encodes each particle's
-                // FULL offset from its parent planet centre (moon orbit + sphere offset).
-                // So  (vx - localX) == parent planet world X,
-                //     (vz - localZ) == parent planet world Z.
-                // Scale ONLY the parent position; add back the unchanged local
-                // structure.  Every moon and ring stays a perfect sphere at all
-                // zoom levels and at every point in its orbit.
-                const localX = localOffsets[i3];
-                const localY = localOffsets[i3 + 1];
-                const localZ = localOffsets[i3 + 2];
-                const orbitScale = 1 + expansionForSpread * 1.5;
-                const moonLocalScale = 1 + expansionForSpread * 0.5;
-                targetX = (vx - localX) * orbitScale + localX * moonLocalScale;
-                targetY = (vy - localY) * orbitScale + localY * moonLocalScale;
-                targetZ = (vz - localZ) * orbitScale + localZ * moonLocalScale;
-            } else {
-                // Stars and other particles - minimal expansion
-                const wave = Math.sin(time * 2 + i) * 2 * expansionForSpread;
-                targetX = vx + (vx * expansionForSpread * 0.3) + wave;
-                targetY = vy + (vy * expansionForSpread * 0.3) + wave;
-                targetZ = vz + (vz * expansionForSpread * 0.3) + wave;
-            }
-        } else {
-            // Planet view or no expansion - use original behavior
-            const wave = Math.sin(time * 2 + i) * 5 * activeExpansion;
-            targetX = vx + (vx * activeExpansion * 2) + wave;
-            targetY = vy + (vy * activeExpansion * 2) + wave;
-            targetZ = vz + (vz * activeExpansion * 2) + wave;
-        }
-
-        // Planets, moons, rings: near-instant positioning to prevent orbital lag
-        // (slow lerp + orbital motion = horizontal smear making spheres into ovals)
-        const bid = particleBodyId[i];
-        const lerpRate = (bid >= 0 || bid === -5 || (bid <= -6 && bid >= -38)) ? 0.92 : 0.18;
-        positions[i3] += (targetX - positions[i3]) * lerpRate;
-        positions[i3 + 1] += (targetY - positions[i3 + 1]) * lerpRate;
-        positions[i3 + 2] += (targetZ - positions[i3 + 2]) * lerpRate;
-    }
-
-    geometry.attributes.position.needsUpdate = true;
-    geometry.attributes.size.needsUpdate = true;
     composer.render();
 }
 

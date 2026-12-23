@@ -1,64 +1,59 @@
-# 🌌 Celestial Particle: Hand-Tracked 3D Solar System
+# Celestial Particle: Hand-Tracked 3D Solar System
 
-![Project Preview](https://via.placeholder.com/1200x600/000000/FFFFFF?text=Celestial+Particle+Preview)
+An interactive 3D solar system visualization built with **Three.js**, a custom **GLSL `ShaderMaterial`**, and **MediaPipe Hands** for optional webcam gesture navigation. Explore 130,000 dynamic particles, procedurally colored planets, Saturn's tilted rings, 33 moons, asteroid and Kuiper belts, and crisp inclined orbital paths.
 
-A premium, high-performance 3D solar system visualization built with **Three.js** and powered by **MediaPipe AI** for immersive hand-tracked navigation. Experience the cosmos through a cloud of 130,000+ dynamic particles, procedurally generated celestial bodies, and interactive orbital mechanics.
+## Features
 
-## ✨ Features
+- **130,000 GPU-Accelerated Particles**: Custom vertex and fragment shaders power true per-particle sizes, soft radial glow, additive blending, bloom, and spectral-color-preserving star twinkling in a single CPU pass.
+- **Procedural Cosmos**: Zero external textures or 3D models. Surfaces for the Sun, all 8 planets, Earth's Moon, Saturn's rings (with Cassini & Encke gaps and 26.7° tilt), belts, and starfields are generated mathematically.
+- **Inclined Orbital Paths & 33 Moons**: Crisp `LineLoop` orbits match each planet's inclination, and moon systems stay anchored to their parent planet's orbital plane across zooms and expansions.
+- **Optional Hand Tracking with Fallback**: Navigate via webcam gestures when enabled, or dismiss/toggle the camera off anytime for smooth mouse and touch controls.
+- **Glassmorphic HUD & Dual Views**: Jump straight to any body from the bottom selector bar, inspect gesture feedback, toggle the controls panel, and switch between Solar System and high-detail planet views.
 
-- **130,000+ Dynamic Particles**: High-performance rendering of the entire solar system using `BufferGeometry` and custom GLSL-inspired logic.
-- **AI-Powered Hand Tracking**: Navigate deep space naturally with your hands. Use gestures to rotate, zoom, and switch between planets.
-- **Procedural Cosmos**: No external textures or images. Every planet's surface, Saturn's rings, the asteroid belt, and deep-space starfields are generated mathematically using noise and trigonometry.
-- **Realistic Astronomical Visuals**: Includes limb darkening, atmospheric bloom, planetary inclinations, and accurate moon systems for all major planets.
-- **Dual Perspective**: Seamlessly switch between a broad Solar System view and detailed high-fidelity individual planet views.
-- **Responsive Design**: Fluid experience across desktop and mobile devices.
+## Technologies Used
 
-## 🚀 Technologies Used
-
-- **Three.js**: Core 3D engine for WebGL rendering.
+- **Three.js (`r128`)**: WebGL rendering, `EffectComposer`, `UnrealBloomPass`, and custom GLSL `ShaderMaterial`.
 - **MediaPipe Hands**: Real-time hand landmark detection and gesture recognition.
-- **Vanilla JavaScript**: High-performance procedural generation and animation loops.
-- **CSS3**: Premium glassmorphic UI and layout.
+- **Vanilla JavaScript & CSS3**: Procedural generation, input handling, and responsive glassmorphic UI.
 
-## 🎮 Controls
+## Controls
 
-### 🖐️ Hand Tracking Gestures
-*Requires a webcam*
+### Mouse & Touch
+- **Left Click & Drag / Single-Finger Drag**: Rotate the scene (with smooth inertia).
+- **Scroll Wheel / Two-Finger Pinch**: Zoom in/out (and expand orbits on touch).
+- **Single Click / Tap (on planet)**: Focus the camera on that planet.
+- **Double Click / Double Tap (on planet)**: Enter that planet's high-detail view.
+- **Double Click (in planet view)**: Return to the Solar System view.
+- **Bottom Nav Bar**: Jump directly to Solar System, Sun, Moon, or any planet.
 
-- **Rotate**: Move your wrist to pan and rotate the universe.
-- **Pinch (Thumb + Index)**: Bring your fingers together or apart to "expand" the orbits and zoom in/out.
-- **Thumbs Up (Right Hand)**: Navigate to the **Next** planet.
-- **Thumbs Up (Left Hand)**: Navigate to the **Previous** planet.
+### Keyboard
+- **`ArrowRight` / `ArrowLeft`**: Cycle to the next / previous view.
+- **`0`–`9`**: Jump directly to a view index (`0` = Solar System, `1` = Sun, etc.).
+- **`R`**: Reset rotation, zoom, and focus.
+- **`Escape`**: Clear current planet focus.
 
-### 🖱️ Mouse & Keyboard
-- **Left Click & Drag**: Rotate the camera.
-- **Scroll Wheel**: Deep zoom into focus.
-- **Single Click (on planet)**: Focus camera on the selected planet.
-- **Double Click (on planet)**: Enter the high-detail individual planet view.
-- **Double Click (empty space)**: Return to the full Solar System view.
-- **Escape**: Clear current focus.
+### Hand Tracking Gestures (Optional Webcam)
+- **Move Wrist**: Rotate the universe.
+- **Pinch (Thumb + Index)**: Expand orbits and zoom.
+- **Thumbs Up (Right Hand)**: Next view.
+- **Thumbs Up (Left Hand)**: Previous view.
 
-## 🛠️ Installation & Setup
+## Running Locally
 
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/chinmoy31112/Celestial-Particle.git
-   ```
-2. **Open the project**:
-   Simply open `index.html` in any modern web browser or serve it using a local live server extension.
+Serve the folder over `http://localhost` (recommended so webcam permissions and MediaPipe work reliably):
 
-3. **Enable Camera**:
-   When prompted, allow camera access to enable the hand-tracking features.
+```powershell
+python -m http.server 8000
+```
 
-## 📂 Project Structure
+Then open **http://localhost:8000** in your browser. Internet access is required to load Three.js and MediaPipe from their CDNs.
 
-- `index.html`: Entry point & UI structure.
-- `script.js`: Three.js engine, procedural generation, and MediaPipe logic.
-- `style.css`: Visual styling and premium aesthetics.
+## Project Structure
 
-## 🛡️ License
+- `index.html`: Entry point, CDN imports, and HUD markup.
+- `style.css`: Responsive glassmorphic layout and theme styling.
+- `script.js`: Custom GLSL particle shader, procedural cosmos, inclined orbits, camera/input system, and MediaPipe hand tracking.
+
+## License
 
 Creative Commons Attribution 4.0 International (CC BY 4.0).
-
----
-*Created with 💙 for the love of the cosmos.*

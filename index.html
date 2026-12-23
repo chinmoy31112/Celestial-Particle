@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Hand-Tracked Solar System Particles</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Celestial Particle — Hand-Tracked Solar System</title>
     <link rel="stylesheet" href="style.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/EffectComposer.js"></script>
@@ -18,12 +18,42 @@
 <body>
 
     <div id="ui-layer">
-        <div id="planet-name">Solar System</div>
+        <div id="top-bar">
+            <div id="planet-info">
+                <div id="planet-name">Solar System</div>
+                <div id="view-subtitle">Drag to rotate · Scroll to zoom · Double-click a planet</div>
+            </div>
+            <div id="top-controls">
+                <button id="reset-btn" class="hud-btn" type="button" title="Reset view (R)">Reset</button>
+                <button id="camera-toggle" class="hud-btn" type="button" title="Toggle hand tracking camera">Camera: On</button>
+                <button id="help-toggle" class="hud-btn" type="button" title="Show controls">?</button>
+            </div>
+        </div>
+
+        <div id="help-panel" class="glass hidden">
+            <div class="help-title">Controls</div>
+            <div class="help-grid">
+                <span class="help-key">Drag / Wrist</span><span>Rotate view</span>
+                <span class="help-key">Scroll / Pinch</span><span>Zoom &amp; expand orbits</span>
+                <span class="help-key">Click planet</span><span>Focus camera</span>
+                <span class="help-key">Double-click</span><span>Enter / exit planet view</span>
+                <span class="help-key">Thumbs up (R / L)</span><span>Next / previous view</span>
+                <span class="help-key">Arrows / Esc / R</span><span>Cycle / unfocus / reset</span>
+            </div>
+        </div>
+
+        <div id="planet-nav" class="glass" aria-label="Celestial body navigation"></div>
         <div id="gesture-indicator"></div>
+        <div id="camera-status"></div>
     </div>
 
-    <div id="loading">Loading Camera &amp; AI Models...</div>
+    <div id="loading">
+        <div>Initializing Solar System &amp; Hand Tracking...</div>
+        <button id="dismiss-loading" class="hud-btn" type="button">Continue with Mouse</button>
+    </div>
+
     <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="webcam-overlay" width="160" height="120"></canvas>
 
     <script src="script.js"></script>
 </body>
