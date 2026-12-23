@@ -1,6 +1,6 @@
 // --- 1. THREE.JS SCENE & POST-PROCESSING SETUP ---
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x030202);
+scene.background = new THREE.Color(0x020308);
 
 const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) || window.innerWidth < 768;
 const maxPixelRatio = isMobile ? 1.5 : 2;
@@ -11,25 +11,25 @@ const FOCUS_CAM_DISTANCE = 32;
 const SATURN_RING_TILT = 26.7 * Math.PI / 180;
 const URANUS_AXIAL_TILT = 1.706; // ~97.8 deg
 
-// Milky Way barred spiral constants (seamless zoom-out + dedicated tab)
-const GALAXY_RADIUS = 3800;
+// Milky Way barred spiral constants (true deep-space gap between Solar System & galaxy)
+const GALAXY_RADIUS = 14500;
+const GALAXY_SCALE = GALAXY_RADIUS / 3800; // preserves exact galaxy proportions & beacon appearance
 const GALAXY_BAR_ANGLE = 0.22; // matches slight tilt of the galactic bar
 const GALAXY_DEFAULT_TILT_X = 1.38; // near face-on cinematic view
-const GALAXY_CAM_DEFAULT_Z = 7800;
-const GALAXY_CAM_MAX_Z = 14000;
-const SOLAR_TO_GALAXY_START_Z = 1150;
-const SOLAR_TO_GALAXY_END_Z = 3600;
+const GALAXY_CAM_DEFAULT_Z = 30000;
+const GALAXY_CAM_MAX_Z = 56000;
+const SOLAR_TO_GALAXY_START_Z = 4600;
+const SOLAR_TO_GALAXY_END_Z = 14500;
 const SOLAR_MAX_ZOOM_Z = GALAXY_CAM_MAX_Z;
-const GALAXY_TO_SOLAR_HANDOFF_Z = 3950;
+const GALAXY_TO_SOLAR_HANDOFF_Z = 17000;
 // Real Milky Way Sun position: ~26,670 ly from Sagittarius A* (~53% of visible disk radius)
 // inside the Orion Spur between the inner Sagittarius arm and outer Perseus arm, ~65 ly north of midplane.
-const GALAXY_SUN_POS = new THREE.Vector3(1375, 16, -1375);
+const GALAXY_SUN_POS = new THREE.Vector3(Math.round(1375 * GALAXY_SCALE), Math.round(16 * GALAXY_SCALE), Math.round(-1375 * GALAXY_SCALE));
 
-const MILKY_WAY_VIEW_IDX = 0;
 const SOLAR_VIEW_IDX = 1;
 const MOON_VIEW_IDX = 6;
 
-const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.25, 28000);
+const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.4, 120000);
 camera.position.z = DEFAULT_SOLAR_CAM_Z;
 
 const renderer = new THREE.WebGLRenderer({ antialias: !isMobile, alpha: false, powerPreference: 'high-performance' });
@@ -66,7 +66,7 @@ const dismissLoadingBtn = document.getElementById('dismiss-loading');
 const cameraStatusEl = document.getElementById('camera-status');
 const cameraToggleBtn = document.getElementById('camera-toggle');
 const orbitsToggleBtn = document.getElementById('orbits-toggle');
-const resetBtn = document.getElementById('reset-btn');
+const helixToggleBtn = document.getElementById('helix-toggle');
 const helpToggleBtn = document.getElementById('help-toggle');
 const helpPanelEl = document.getElementById('help-panel');
 const videoElement = document.getElementById('webcam');
@@ -310,7 +310,7 @@ function createSunMaterial() {
 
                 vec3 viewDir = normalize(cameraPosition - vWorldPos);
                 float ndotv = max(dot(normalize(vWorldNormal), viewDir), 0.0);
-                float rim = pow(max(1.0 - ndotv, 0.0), 2.4);
+                float rim = pow(max(1.0 - ndotv, 0.0001), 2.4);
                 col += vec3(0.58, 0.24, 0.04) * rim;
                 // Keep incandescent core center bright
                 col *= 0.92 + 0.18 * sqrt(ndotv);
@@ -495,13 +495,13 @@ function createPlanetMaterial(kind, baseColorHex, atmoColorHex, atmoStrength) {
                 // Ocean specular glint on Earth
                 if (specMask > 0.01 && ndotl > 0.0) {
                     vec3 H = normalize(L + V);
-                    float spec = pow(max(dot(N, H), 0.0), 42.0) * specMask * diffuse;
+                    float spec = pow(max(dot(N, H), 0.0001), 42.0) * specMask * diffuse;
                     lit += vec3(0.95, 0.92, 0.82) * spec * 0.6;
                 }
 
                 // Sunlit atmospheric Fresnel rim glow
                 if (uAtmoStrength > 0.01) {
-                    float rim = pow(max(1.0 - max(dot(N, V), 0.0), 0.0), 2.6);
+                    float rim = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 2.6);
                     float sunSide = smoothstep(-0.35, 0.65, ndotl);
                     lit += uAtmoColor * rim * uAtmoStrength * (0.28 + 0.92 * sunSide);
                 }
@@ -541,7 +541,7 @@ function createAtmosphereHaloMaterial(colorHex, strength) {
                 vec3 L = normalize(uSunWorldPos - vWorldPos);
                 // BackSide sphere (r = 1.14 * planetR): visible halo band spans dot(N, V) in [-0.48, 0.0],
                 // peaking right at the planet's limb (-0.48) and feathering to 0 at the outer edge (0.0).
-                float fresnel = pow(clamp(-dot(N, V) / 0.50, 0.0, 1.0), 2.4);
+                float fresnel = pow(clamp(-dot(N, V) / 0.50, 0.0001, 1.0), 2.4);
                 float sunSide = smoothstep(-0.35, 0.65, dot(-N, L));
                 float alpha = fresnel * uStrength * (0.24 + 0.76 * sunSide);
                 gl_FragColor = vec4(uColor, alpha);
@@ -844,7 +844,8 @@ function buildStarfield(count, minR, maxR) {
     const col = new Float32Array(count * 3);
     const siz = new Float32Array(count);
     const pha = new Float32Array(count);
-    const bandTilt = 0.48;
+    // Real 60.2° galactic inclination so Milky Way band stars sit inside the sky dome's dust band
+    const bandTilt = 60.2 * Math.PI / 180;
     const cosT = Math.cos(bandTilt);
     const sinT = Math.sin(bandTilt);
 
@@ -895,18 +896,40 @@ function buildStarfield(count, minR, maxR) {
         uniforms: {
             uTime: sharedShaderUniforms.uTime,
             uPixelRatio: { value: Math.min(window.devicePixelRatio, maxPixelRatio) },
-            uOpacity: { value: 1.0 }
+            uOpacity: { value: 1.0 },
+            uDrift: { value: 0.0 },
+            uDriftMix: { value: 0.0 },
+            uWrapHalf: { value: 9200.0 },
+            uTravelDir: { value: new THREE.Vector3(-0.14, 0.8678, 0.4768).normalize() }
         },
         vertexShader: `
             attribute float size;
             attribute float aPhase;
             uniform float uTime;
             uniform float uPixelRatio;
+            uniform float uDrift;
+            uniform float uDriftMix;
+            uniform float uWrapHalf;
+            uniform vec3 uTravelDir;
             varying vec3 vColor;
+            varying float vEdgeFade;
             void main() {
                 float tw = 0.78 + 0.22 * sin(uTime * 1.6 + aPhase);
                 vColor = color * tw;
-                vec4 mv = modelViewMatrix * vec4(position, 1.0);
+
+                vec3 p = position;
+                float edgeFade = 1.0;
+                if (uDriftMix > 0.001) {
+                    // Real 3D parallax: brighter/closer stars glide noticeably faster than distant ones
+                    float parallax = clamp(0.45 + size * 0.32, 0.45, 2.2);
+                    float d = dot(p, uTravelDir);
+                    float wrapped = mod(d - uDrift * parallax + uWrapHalf, 2.0 * uWrapHalf) - uWrapHalf;
+                    p += uTravelDir * (wrapped - d) * uDriftMix;
+                    edgeFade = mix(1.0, smoothstep(uWrapHalf, uWrapHalf * 0.72, abs(wrapped)), uDriftMix);
+                }
+                vEdgeFade = edgeFade;
+
+                vec4 mv = modelViewMatrix * vec4(p, 1.0);
                 gl_PointSize = clamp(size * uPixelRatio, 1.0, 7.0);
                 gl_Position = projectionMatrix * mv;
             }
@@ -914,10 +937,11 @@ function buildStarfield(count, minR, maxR) {
         fragmentShader: `
             uniform float uOpacity;
             varying vec3 vColor;
+            varying float vEdgeFade;
             void main() {
                 float r = length(gl_PointCoord - vec2(0.5)) * 2.0;
                 if (r > 1.0) discard;
-                float a = exp(-r * r * 5.0) * uOpacity;
+                float a = exp(-r * r * 5.0) * uOpacity * vEdgeFade;
                 gl_FragColor = vec4(vColor, a);
             }
         `,
@@ -1320,7 +1344,7 @@ function buildMilkyWayGalaxy() {
     });
     const coreGlow = new THREE.Sprite(coreGlowMat);
     coreGlow.scale.set(GALAXY_RADIUS * 0.42, GALAXY_RADIUS * 0.56, 1);
-    coreGlow.position.set(0, 14, 0);
+    coreGlow.position.set(0, 14 * GALAXY_SCALE, 0);
     group.add(coreGlow);
 
     // 3. 3D sparkling star clusters rejection-sampled directly onto the bright spiral arms
@@ -1362,9 +1386,9 @@ function buildMilkyWayGalaxy() {
         const x = (ux * 2.0 - 1.0) * halfSpan;
         const z = (uy * 2.0 - 1.0) * halfSpan;
         const rNorm = Math.hypot(ux * 2.0 - 1.0, uy * 2.0 - 1.0);
-        const y = isHalo
+        const y = (isHalo
             ? (rand() - 0.5) * 340
-            : (rand() + rand() - 1.0) * (rNorm < 0.22 ? (160 - rNorm * 300) : (52 * (1 - rNorm * 0.5)));
+            : (rand() + rand() - 1.0) * (rNorm < 0.22 ? (160 - rNorm * 300) : (52 * (1 - rNorm * 0.5)))) * GALAXY_SCALE;
 
         const i3 = placed * 3;
         let cr = 0.86, cg = 0.90, cb = 1.0;
@@ -1464,8 +1488,8 @@ function buildMilkyWayGalaxy() {
         opacity: 0.0
     });
     const dwarf = new THREE.Sprite(dwarfMat);
-    dwarf.position.set(GALAXY_RADIUS * 0.90, 60, -GALAXY_RADIUS * 0.05);
-    dwarf.scale.set(420, 210, 1);
+    dwarf.position.set(GALAXY_RADIUS * 0.90, 60 * GALAXY_SCALE, -GALAXY_RADIUS * 0.05);
+    dwarf.scale.set(420 * GALAXY_SCALE, 210 * GALAXY_SCALE, 1);
     group.add(dwarf);
 
     // 5. Sparse deep-space background stars far beyond the Milky Way disk
@@ -1476,7 +1500,7 @@ function buildMilkyWayGalaxy() {
     const bgSiz = new Float32Array(bgCount);
     for (let i = 0; i < bgCount; i++) {
         const i3 = i * 3;
-        const r = 10500 + Math.random() * 7500;
+        const r = 42000 + Math.random() * 34000;
         const th = Math.random() * Math.PI * 2;
         const ph = Math.acos(2 * Math.random() - 1);
         bgPos[i3] = r * Math.sin(ph) * Math.cos(th);
@@ -1533,7 +1557,7 @@ function buildMilkyWayGalaxy() {
     });
     const sunMarker = new THREE.Sprite(sunMarkerMat);
     sunMarker.position.copy(GALAXY_SUN_POS);
-    sunMarker.scale.set(520, 520, 1);
+    sunMarker.scale.set(520 * GALAXY_SCALE, 520 * GALAXY_SCALE, 1);
     sunMarker.renderOrder = 10;
     group.add(sunMarker);
 
@@ -1547,9 +1571,63 @@ function buildMilkyWayGalaxy() {
     });
     const sunRing = new THREE.Sprite(sunRingMat);
     sunRing.position.copy(GALAXY_SUN_POS);
-    sunRing.scale.set(540, 540, 1);
+    sunRing.scale.set(540 * GALAXY_SCALE, 540 * GALAXY_SCALE, 1);
     sunRing.renderOrder = 11;
     group.add(sunRing);
+
+    // 7. Real galactic orbit around Sagittarius A*: ~230 km/s (~230M yr), bobbing ~3.5x vertically across the disk
+    const sunGalR = Math.hypot(GALAXY_SUN_POS.x, GALAXY_SUN_POS.z);
+    const sunGalAng = Math.atan2(GALAXY_SUN_POS.z, GALAXY_SUN_POS.x);
+    const galBobAmp = 44 * GALAXY_SCALE;
+    const galBobCycles = 3.5;
+    const galOrbitY = (ang) => GALAXY_SUN_POS.y + Math.sin((sunGalAng - ang) * galBobCycles) * galBobAmp;
+    const galOrbitPts = [];
+    for (let s = 0; s < 220; s++) {
+        const a = (s / 220) * Math.PI * 2;
+        galOrbitPts.push(new THREE.Vector3(Math.cos(a) * sunGalR, galOrbitY(a), Math.sin(a) * sunGalR));
+    }
+    const galOrbitMat = new THREE.LineBasicMaterial({
+        color: 0xf4c977,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.0
+    });
+    const galOrbitLoop = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(galOrbitPts), galOrbitMat);
+    galOrbitLoop.renderOrder = 8;
+    galOrbitLoop.visible = false;
+    group.add(galOrbitLoop);
+
+    const wakeSegs = 90;
+    const wakePos = new Float32Array(wakeSegs * 3);
+    const wakeCol = new Float32Array(wakeSegs * 3);
+    const wakeArcSpan = Math.PI * 0.68; // ~122° wake trailing BEHIND CCW trailing-arm rotation (+angle = past)
+    for (let i = 0; i < wakeSegs; i++) {
+        const t = i / (wakeSegs - 1);
+        const a = sunGalAng + t * wakeArcSpan;
+        const i3 = i * 3;
+        wakePos[i3] = Math.cos(a) * sunGalR;
+        wakePos[i3 + 1] = galOrbitY(a);
+        wakePos[i3 + 2] = Math.sin(a) * sunGalR;
+        const fade = Math.pow(1.0 - t, 1.85);
+        wakeCol[i3] = 1.0 * fade;
+        wakeCol[i3 + 1] = 0.80 * fade;
+        wakeCol[i3 + 2] = 0.36 * fade;
+    }
+    const wakeGeo = new THREE.BufferGeometry();
+    wakeGeo.setAttribute('position', new THREE.BufferAttribute(wakePos, 3));
+    wakeGeo.setAttribute('color', new THREE.BufferAttribute(wakeCol, 3));
+    const galWakeMat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: false,
+        opacity: 0.0
+    });
+    const galWakeLine = new THREE.Line(wakeGeo, galWakeMat);
+    galWakeLine.renderOrder = 9;
+    galWakeLine.visible = false;
+    group.add(galWakeLine);
 
     return {
         group,
@@ -1559,7 +1637,11 @@ function buildMilkyWayGalaxy() {
         dwarfMat,
         sunMarkerMat,
         sunRing,
-        sunRingMat
+        sunRingMat,
+        galOrbitLoop,
+        galOrbitMat,
+        galWakeLine,
+        galWakeMat
     };
 }
 
@@ -1571,11 +1653,13 @@ function setGalaxyOpacity(alpha) {
     galaxyRefs.dwarfMat.opacity = a * 0.55;
     galaxyRefs.sunMarkerMat.opacity = a;
     galaxyRefs.sunRingMat.opacity = a * 0.85;
+    galaxyRefs.galOrbitMat.opacity = a * 0.22;
+    galaxyRefs.galWakeMat.opacity = a * 0.88;
 }
 
 function updateSunBeaconPulse(time, galaxyOpacity) {
     const pulse = 0.5 + 0.5 * Math.sin(time * 2.5);
-    const ringScale = 480 + pulse * 210;
+    const ringScale = (480 + pulse * 210) * GALAXY_SCALE;
     galaxyRefs.sunRing.scale.set(ringScale, ringScale, 1);
     galaxyRefs.sunRingMat.opacity = galaxyOpacity * (0.42 + 0.50 * (1.0 - pulse));
 }
@@ -1585,11 +1669,118 @@ function smoothstep01(t) {
     return x * x * (3 - 2 * x);
 }
 
+// --- 5C. REALISTIC DEEP-SPACE CELESTIAL DOME (MILKY WAY BAND, GREAT RIFT, ZODIACAL GLOW) ---
+function buildDeepSpaceBackdrop() {
+    const geo = new THREE.SphereGeometry(22000, isMobile ? 32 : 48, isMobile ? 20 : 32);
+    const mat = new THREE.ShaderMaterial({
+        uniforms: {
+            uOpacity: { value: 1.0 }
+        },
+        vertexShader: `
+            varying vec3 vDir;
+            void main() {
+                vDir = normalize(position);
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `,
+        fragmentShader: `
+            uniform float uOpacity;
+            varying vec3 vDir;
+            ${GLSL_NOISE_3D}
+
+            // Fast 3-octave FBM (smooth on mobile GPUs while keeping crisp cosmic cloud structure)
+            float skyFbm(vec3 p) {
+                float v = 0.0;
+                float a = 0.5;
+                for (int i = 0; i < 3; i++) {
+                    v += a * noise3(p);
+                    p = p * 2.12 + vec3(2.3, 5.1, 1.7);
+                    a *= 0.5;
+                }
+                return v;
+            }
+
+            void main() {
+                if (uOpacity < 0.004) discard;
+                vec3 d = normalize(vDir);
+
+                // Rotate ecliptic direction into the real 60.2° tilted Galactic frame
+                float c = 0.4970; // cos(60.2°)
+                float s = 0.8678; // sin(60.2°)
+                vec3 g = vec3(d.x, d.y * c + d.z * s, -d.y * s + d.z * c);
+
+                float lat = abs(g.y);
+                float bandWide = exp(-lat * lat * 7.8);
+                float bandCore = exp(-lat * lat * 32.0);
+
+                // Organic Milky Way star clouds & Great Rift dark absorbing dust lanes
+                float nLarge = skyFbm(g * 3.8 + vec3(1.4, 2.7, -0.8));
+                float nFine = skyFbm(g * 9.5 + vec3(5.2, -1.9, 3.4));
+                float cloud = smoothstep(0.24, 0.82, nLarge * 0.62 + nFine * 0.38);
+
+                // Real Sagittarius galactic bulge glowing subtly amber toward (-0.55, 0.0, -0.83)
+                vec3 sagDir = normalize(vec3(-0.55, 0.0, -0.83));
+                float toCore = max(0.0, dot(g, sagDir));
+                float bulge = pow(max(toCore, 0.0001), 5.5) * exp(-lat * lat * 12.0);
+
+                // Dark Great Rift lane carving through the luminous central Milky Way ridge
+                float riftWave = g.y + (nLarge - 0.5) * 0.16;
+                float riftMask = exp(-riftWave * riftWave * 190.0) * smoothstep(0.40, 0.72, nFine) * (0.45 + 0.55 * toCore);
+
+                // Faint deep-space color palette (low calibrated luminance so planet dark sides stay crisp!)
+                vec3 spaceVoid = vec3(0.005, 0.008, 0.020);
+                vec3 outerBlue = vec3(0.048, 0.068, 0.118);
+                vec3 starCloud = vec3(0.115, 0.128, 0.175);
+                vec3 coreAmber = vec3(0.215, 0.155, 0.098);
+                vec3 nebRose = vec3(0.145, 0.055, 0.078);
+
+                vec3 col = spaceVoid;
+                col += mix(outerBlue, starCloud, cloud) * bandWide * (0.38 + 0.85 * cloud);
+                col += coreAmber * (bulge * (0.65 + 0.55 * nLarge) + bandCore * cloud * 0.18 * (0.3 + 0.7 * toCore));
+
+                // Delicate emission nebula pockets (Orion/Lagoon/Carina feel) along the Milky Way plane
+                float h2 = smoothstep(0.66, 0.86, skyFbm(g * 7.2 + vec3(-3.1, 4.4, 2.2))) * bandCore;
+                col += nebRose * h2 * 0.72;
+
+                // Carve dark espresso Great Rift dust clouds across the band
+                col *= mix(1.0, 0.22, clamp(riftMask * 0.92, 0.0, 0.92));
+
+                // Very faint warm zodiacal glow hugging the ecliptic plane (sunlight scattered off inner dust)
+                float eclipticGlow = exp(-d.y * d.y * 28.0) * (0.38 + 0.62 * smoothstep(0.25, 0.75, nLarge));
+                col += vec3(0.030, 0.026, 0.022) * eclipticGlow;
+
+                // Subtle distant Andromeda-style spiral galaxy smudge off the galactic plane
+                vec3 andDir = normalize(vec3(0.68, 0.52, -0.52));
+                vec3 toA = d - andDir;
+                float aDist = length(vec2(toA.x * 1.0 + toA.z * 0.6, toA.y * 2.5));
+                col += vec3(0.14, 0.13, 0.16) * exp(-aDist * aDist * 680.0);
+
+                // Subtle Large Magellanic Cloud smudge in the southern galactic sky
+                vec3 lmcDir = normalize(vec3(-0.32, -0.62, 0.72));
+                float lmcD = length(d - lmcDir);
+                col += vec3(0.075, 0.088, 0.125) * exp(-lmcD * lmcD * 140.0) * (0.6 + 0.6 * nFine);
+
+                gl_FragColor = vec4(col, uOpacity);
+            }
+        `,
+        side: THREE.BackSide,
+        depthWrite: false,
+        transparent: true
+    });
+
+    const dome = new THREE.Mesh(geo, mat);
+    dome.renderOrder = -10;
+    return { dome, mat };
+}
+
 // --- 6. BUILD SCENE GROUPS (SOLAR SYSTEM & DETAIL VIEW) ---
 const systemRoot = new THREE.Group();
 scene.add(systemRoot);
 
-const starfield = buildStarfield(isMobile ? 7000 : 14000, 1250, 3400);
+const deepSpaceRefs = buildDeepSpaceBackdrop();
+systemRoot.add(deepSpaceRefs.dome);
+
+const starfield = buildStarfield(isMobile ? 7000 : 14000, 3800, 12500);
 systemRoot.add(starfield);
 
 const galaxyRefs = buildMilkyWayGalaxy();
@@ -1713,6 +1904,343 @@ function buildSolarSystemObjects() {
 
 const beltRefs = buildSolarSystemObjects();
 
+// --- 6B. GALACTIC HELICAL MOTION (GPU TAPERED RIBBONS, REAL ~60° TILT, ~230 KM/S) ---
+const HELIX_SEGMENTS = isMobile ? 180 : 320;
+const HELIX_TRAIL_LENGTH = 1080;
+// Exact zero-slip turn scale: Mercury ~7.0 coils, Earth ~4.4, Jupiter ~1.9, Neptune ~0.73
+const HELIX_TURNS_PER_UNIT_SPEED = 14.5;
+// Exact ecliptic-to-galactic plane tilt: 60.2° relative to the Sun's ~230 km/s Milky Way orbit
+const GALACTIC_TILT_RAD = 60.2 * Math.PI / 180;
+const HELIX_TRAVEL_DIR = new THREE.Vector3(
+    -0.14,
+    Math.sin(GALACTIC_TILT_RAD),
+    Math.sqrt(Math.max(0, Math.cos(GALACTIC_TILT_RAD) ** 2 - 0.14 ** 2))
+).normalize();
+const HELIX_ORBIT_SPEED_MULT = 4.2;
+const HELIX_STREAM_SPEED = 115.0; // visual streaming speed for interstellar stars & nebula clouds
+const HELIX_BOX_HALF = 680;
+const HELIX_BOX_DEPTH = 1100;
+
+const helixGroup = new THREE.Group();
+helixGroup.visible = false;
+solarGroup.add(helixGroup);
+
+const helixTrails = [];
+const helixNebulaData = [];
+let helixEnabled = false;
+let helixStarDrift = 0;
+let helixDriftMix = 0;
+let _helixNebulaPerpA = null;
+let _helixNebulaPerpB = null;
+let _helixDustMat = null;
+
+function createHelixNebulaTexture(rgbInner, rgbOuter) {
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const c = size * 0.5;
+    const g = ctx.createRadialGradient(c, c, 0, c, c, c);
+    g.addColorStop(0.0, `rgba(${rgbInner}, 0.22)`);
+    g.addColorStop(0.38, `rgba(${rgbOuter}, 0.12)`);
+    g.addColorStop(0.75, `rgba(${rgbOuter}, 0.03)`);
+    g.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.needsUpdate = true;
+    return tex;
+}
+
+function buildHelixMotionObjects() {
+    const perpA = new THREE.Vector3(1, 0, 0);
+    const perpB = new THREE.Vector3().crossVectors(HELIX_TRAVEL_DIR, perpA).normalize();
+    perpA.crossVectors(perpB, HELIX_TRAVEL_DIR).normalize();
+    _helixNebulaPerpA = perpA;
+    _helixNebulaPerpB = perpB;
+
+    // 1. 9 GPU-accelerated camera-facing glowing tapered ribbons (Sun + 8 planets)
+    // Infinite smoothness, zero CPU shifting, identical corkscrews at 30/60/120/144 Hz!
+    for (let b = 0; b < BODIES.length; b++) {
+        const body = BODIES[b];
+        const isSun = b === 0;
+        const turnSpan = isSun ? 0.0 : body.speed * HELIX_TURNS_PER_UNIT_SPEED * Math.PI * 2.0;
+        const incSin = Math.sin(body.inc || 0);
+        const segCount = HELIX_SEGMENTS;
+        const vertCount = (segCount + 1) * 2;
+        const positions = new Float32Array(vertCount * 3); // dummy bounding placeholder
+        const aS = new Float32Array(vertCount);
+        const aSide = new Float32Array(vertCount);
+        const indices = new Uint16Array(segCount * 6);
+
+        for (let i = 0; i <= segCount; i++) {
+            const s = i / segCount;
+            const vi = i * 2;
+            aS[vi] = s;
+            aSide[vi] = -1.0;
+            aS[vi + 1] = s;
+            aSide[vi + 1] = 1.0;
+        }
+        for (let i = 0; i < segCount; i++) {
+            const vi = i * 2;
+            const ii = i * 6;
+            indices[ii] = vi;
+            indices[ii + 1] = vi + 1;
+            indices[ii + 2] = vi + 2;
+            indices[ii + 3] = vi + 1;
+            indices[ii + 4] = vi + 3;
+            indices[ii + 5] = vi + 2;
+        }
+
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute('aS', new THREE.BufferAttribute(aS, 1));
+        geo.setAttribute('aSide', new THREE.BufferAttribute(aSide, 1));
+        if (geo.setIndex) geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+        const baseWidth = isSun ? 11.5 : (b >= 5 ? 6.8 : 4.6);
+        const tailWidth = isSun ? 2.8 : 1.2;
+        const mat = new THREE.ShaderMaterial({
+            uniforms: {
+                uTime: sharedShaderUniforms.uTime,
+                uAngle: { value: orbitAngles[b] },
+                uOrbitR: { value: body.orbitR },
+                uIncSin: { value: incSin },
+                uTurnSpan: { value: turnSpan },
+                uTrailLen: { value: isSun ? HELIX_TRAIL_LENGTH * 1.15 : HELIX_TRAIL_LENGTH },
+                uTravelDir: { value: HELIX_TRAVEL_DIR },
+                uColor: { value: new THREE.Color(parseInt(body.accent.slice(1), 16)) },
+                uHeadWidth: { value: baseWidth },
+                uTailWidth: { value: tailWidth },
+                uOpacity: { value: isSun ? 0.92 : (b >= 5 ? 0.86 : 0.78) }
+            },
+            vertexShader: `
+                attribute float aS;
+                attribute float aSide;
+                uniform float uAngle;
+                uniform float uOrbitR;
+                uniform float uIncSin;
+                uniform float uTurnSpan;
+                uniform float uTrailLen;
+                uniform vec3 uTravelDir;
+                uniform float uHeadWidth;
+                uniform float uTailWidth;
+                varying float vS;
+                varying float vSide;
+
+                vec3 helixPos(float s) {
+                    // Past angle is +s * uTurnSpan because prograde planets orbit CCW (-angle) from North
+                    float a = uAngle + s * uTurnSpan;
+                    float drift = s * uTrailLen;
+                    // Real subtle sinusoidal vertical bobbing as the Sun crosses the galactic midplane
+                    float bob = uTurnSpan < 0.01 ? sin(s * 6.28318 * 1.1) * 18.0 : 0.0;
+                    return vec3(cos(a) * uOrbitR + bob, sin(a) * uOrbitR * uIncSin, sin(a) * uOrbitR) - uTravelDir * drift;
+                }
+
+                void main() {
+                    float eps = 0.0025;
+                    vec3 p = helixPos(aS);
+                    vec3 pNext = helixPos(min(1.0, aS + eps));
+                    vec3 pPrev = helixPos(max(0.0, aS - eps));
+                    vec3 tangent = normalize(pNext - pPrev);
+
+                    vec4 wp = modelMatrix * vec4(p, 1.0);
+                    vec3 worldTan = normalize(mat3(modelMatrix) * tangent);
+                    vec3 toCam = normalize(cameraPosition - wp.xyz);
+                    vec3 sideDir = cross(worldTan, toCam);
+                    float sLen = length(sideDir);
+                    sideDir = sLen > 0.0001 ? sideDir / sLen : vec3(1.0, 0.0, 0.0);
+
+                    float width = mix(uHeadWidth, uTailWidth, pow(max(aS, 0.0001), 0.72));
+                    // Slight flare right behind the planet so it feels energized & attached
+                    width *= 1.0 + 0.55 * exp(-aS * 28.0);
+                    wp.xyz += sideDir * aSide * width;
+
+                    vS = aS;
+                    vSide = aSide;
+                    gl_Position = projectionMatrix * viewMatrix * wp;
+                }
+            `,
+            fragmentShader: `
+                uniform float uTime;
+                uniform vec3 uColor;
+                uniform float uOpacity;
+                varying float vS;
+                varying float vSide;
+
+                void main() {
+                    float d = abs(vSide);
+                    // Crisp luminous inner filament + wide soft blooming aura
+                    float core = exp(-d * d * 18.0);
+                    float aura = exp(-d * d * 3.8) * 0.52;
+                    float pulse = 0.88 + 0.12 * sin(vS * 26.0 - uTime * 4.2);
+                    float headBoost = 1.0 + 0.85 * exp(-vS * 22.0);
+                    float tailFade = pow(max(0.0001, 1.0 - vS), 1.38);
+
+                    vec3 col = mix(uColor, vec3(1.0, 0.98, 0.94), core * 0.58 * headBoost);
+                    float alpha = (core * 0.95 + aura) * tailFade * pulse * uOpacity;
+                    if (alpha < 0.004) discard;
+                    gl_FragColor = vec4(col * (0.95 + 0.45 * core), alpha);
+                }
+            `,
+            transparent: true,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            side: THREE.DoubleSide
+        });
+
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = isSun ? 6 : 5;
+        helixGroup.add(mesh);
+        helixTrails.push({ mesh, mat, turnSpan, trailLen: isSun ? HELIX_TRAIL_LENGTH * 1.15 : HELIX_TRAIL_LENGTH });
+    }
+
+    // 2. Vast soft interstellar nebula clouds passing behind the Solar System (real ISM depth)
+    const nebulaSpecs = [
+        { inner: '54, 168, 212', outer: '16, 78, 124', u: -220, v: 90, w: -320, size: 1280, speedMul: 0.42 },
+        { inner: '86, 138, 224', outer: '28, 52, 118', u: 290, v: -120, w: -720, size: 1460, speedMul: 0.34 },
+        { inner: '48, 160, 198', outer: '16, 68, 112', u: -340, v: -190, w: 420, size: 1320, speedMul: 0.48 },
+        { inner: '208, 148, 86', outer: '86, 46, 20', u: 80, v: 130, w: -540, size: 1080, speedMul: 0.38 },
+        { inner: '70, 158, 220', outer: '22, 64, 128', u: 320, v: 180, w: 860, size: 1520, speedMul: 0.36 },
+        { inner: '128, 96, 204', outer: '46, 32, 96', u: -240, v: 210, w: -1020, size: 1420, speedMul: 0.32 }
+    ];
+    for (const ns of nebulaSpecs) {
+        const nMat = new THREE.SpriteMaterial({
+            map: createHelixNebulaTexture(ns.inner, ns.outer),
+            blending: THREE.AdditiveBlending,
+            transparent: true,
+            depthWrite: false,
+            opacity: 0.52
+        });
+        const sprite = new THREE.Sprite(nMat);
+        sprite.scale.set(ns.size, ns.size, 1);
+        helixGroup.add(sprite);
+        helixNebulaData.push({ sprite, u: ns.u, v: ns.v, w: ns.w, speedMul: ns.speedMul });
+    }
+
+    // 3. Soft pinpoint interstellar cosmic dust & passing foreground stars (NO rain-like lines!)
+    const dustCount = isMobile ? 420 : 900;
+    const dPos = new Float32Array(dustCount * 3);
+    const dCol = new Float32Array(dustCount * 3);
+    const dSiz = new Float32Array(dustCount);
+    const dSpd = new Float32Array(dustCount);
+    for (let i = 0; i < dustCount; i++) {
+        const i3 = i * 3;
+        const u = (Math.random() - 0.5) * 2 * (HELIX_BOX_HALF * 1.45);
+        const v = (Math.random() - 0.5) * 2 * (HELIX_BOX_HALF * 1.45);
+        const w = (Math.random() - 0.5) * 2 * (HELIX_BOX_DEPTH * 1.25);
+        dPos[i3] = perpA.x * u + perpB.x * v + HELIX_TRAVEL_DIR.x * w;
+        dPos[i3 + 1] = perpA.y * u + perpB.y * v + HELIX_TRAVEL_DIR.y * w;
+        dPos[i3 + 2] = perpA.z * u + perpB.z * v + HELIX_TRAVEL_DIR.z * w;
+        const tint = Math.random();
+        const cr = tint < 0.24 ? 1.0 : (tint < 0.68 ? 0.78 : 0.96);
+        const cg = tint < 0.24 ? 0.85 : (tint < 0.68 ? 0.90 : 0.96);
+        const cb = tint < 0.24 ? 0.62 : 1.0;
+        const br = 0.34 + Math.random() * 0.66;
+        dCol[i3] = cr * br; dCol[i3 + 1] = cg * br; dCol[i3 + 2] = cb * br;
+        dSiz[i] = 1.6 + Math.random() * 3.4;
+        dSpd[i] = 0.8 + Math.random() * 1.75;
+    }
+
+    const dGeo = new THREE.BufferGeometry();
+    dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
+    dGeo.setAttribute('color', new THREE.BufferAttribute(dCol, 3));
+    dGeo.setAttribute('size', new THREE.BufferAttribute(dSiz, 1));
+    dGeo.setAttribute('aSpeed', new THREE.BufferAttribute(dSpd, 1));
+
+    const dustMat = new THREE.ShaderMaterial({
+        uniforms: {
+            uDrift: { value: 0.0 },
+            uWrapHalf: { value: HELIX_BOX_DEPTH * 1.25 },
+            uTravelDir: { value: HELIX_TRAVEL_DIR },
+            uPixelRatio: { value: Math.min(window.devicePixelRatio, maxPixelRatio) }
+        },
+        vertexShader: `
+            attribute float size;
+            attribute float aSpeed;
+            uniform float uDrift;
+            uniform float uWrapHalf;
+            uniform vec3 uTravelDir;
+            uniform float uPixelRatio;
+            varying vec3 vColor;
+            varying float vFade;
+            void main() {
+                vec3 p = position;
+                float d = dot(p, uTravelDir);
+                float wrapped = mod(d - uDrift * aSpeed + uWrapHalf, 2.0 * uWrapHalf) - uWrapHalf;
+                p += uTravelDir * (wrapped - d);
+                vFade = smoothstep(uWrapHalf, uWrapHalf * 0.68, abs(wrapped));
+                vColor = color;
+                vec4 mv = modelViewMatrix * vec4(p, 1.0);
+                float perspective = clamp(620.0 / max(120.0, -mv.z), 0.55, 2.4);
+                gl_PointSize = clamp(size * uPixelRatio * perspective, 1.2, 7.5);
+                gl_Position = projectionMatrix * mv;
+            }
+        `,
+        fragmentShader: `
+            varying vec3 vColor;
+            varying float vFade;
+            void main() {
+                float r = length(gl_PointCoord - vec2(0.5)) * 2.0;
+                if (r > 1.0) discard;
+                float a = exp(-r * r * 4.8) * vFade;
+                gl_FragColor = vec4(vColor, a);
+            }
+        `,
+        vertexColors: true,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+    });
+
+    const dustPoints = new THREE.Points(dGeo, dustMat);
+    dustPoints.frustumCulled = false;
+    helixGroup.add(dustPoints);
+    _helixDustMat = dustMat;
+}
+
+buildHelixMotionObjects();
+
+function updateHelixMotion(dt) {
+    // Sync each GPU ribbon directly to its planet's live angle — zero slip, zero lag!
+    for (let b = 0; b < BODIES.length; b++) {
+        helixTrails[b].mat.uniforms.uAngle.value = orbitAngles[b];
+    }
+
+    // Advance GPU drift for BOTH nearby cosmic dust motes & the full 14,000-star background
+    helixStarDrift += HELIX_STREAM_SPEED * 2.4 * dt;
+    if (_helixDustMat) {
+        _helixDustMat.uniforms.uDrift.value = helixStarDrift;
+    }
+
+    // Drift vast interstellar nebula clouds smoothly backward for unmistakable galactic motion
+    const nebDrift = HELIX_STREAM_SPEED * 1.15 * dt;
+    for (let i = 0; i < helixNebulaData.length; i++) {
+        const nd = helixNebulaData[i];
+        nd.w -= nebDrift * nd.speedMul;
+        if (nd.w < -1350) nd.w += 2700;
+        nd.sprite.position.set(
+            _helixNebulaPerpA.x * nd.u + _helixNebulaPerpB.x * nd.v + HELIX_TRAVEL_DIR.x * nd.w,
+            _helixNebulaPerpA.y * nd.u + _helixNebulaPerpB.y * nd.v + HELIX_TRAVEL_DIR.y * nd.w,
+            _helixNebulaPerpA.z * nd.u + _helixNebulaPerpB.z * nd.v + HELIX_TRAVEL_DIR.z * nd.w
+        );
+    }
+}
+
+function setHelixEnabled(enabled) {
+    helixEnabled = enabled;
+    helixGroup.visible = isSolarSystemView && enabled;
+    if (helixToggleBtn) {
+        helixToggleBtn.textContent = enabled ? 'Helix: On' : 'Helix: Off';
+        helixToggleBtn.classList.toggle('active', enabled);
+    }
+    if (enabled) {
+        updateHelixMotion(0);
+    }
+}
+
 // Detail View Builder
 let detailPlanetMesh = null;
 let detailMoonMeshes = [];
@@ -1830,6 +2358,8 @@ function setTitleTheme(text, accentHex, subtitleText) {
 function setOrbitsVisible(visible) {
     orbitsVisible = visible;
     orbitLinesGroup.visible = isSolarSystemView && visible;
+    if (galaxyRefs.galOrbitLoop) galaxyRefs.galOrbitLoop.visible = visible;
+    if (galaxyRefs.galWakeLine) galaxyRefs.galWakeLine.visible = visible;
     if (detailMoonOrbitGroup) detailMoonOrbitGroup.visible = !isSolarSystemView && visible && currentDetailMoons.length > 0;
     if (orbitsToggleBtn) {
         orbitsToggleBtn.textContent = visible ? 'Orbits: On' : 'Orbits: Off';
@@ -2029,7 +2559,11 @@ function switchView(index) {
         detailGroup.visible = false;
         orbitLinesGroup.visible = false;
         starfield.visible = false;
+        deepSpaceRefs.dome.visible = false;
+        deepSpaceRefs.mat.uniforms.uOpacity.value = 0.0;
         if (starfield.material.uniforms.uOpacity) starfield.material.uniforms.uOpacity.value = 0.0;
+        if (starfield.material.uniforms.uDriftMix) starfield.material.uniforms.uDriftMix.value = 0.0;
+        helixDriftMix = 0;
         galaxyRefs.group.visible = true;
         galaxyRefs.group.position.set(0, 0, 0);
         setGalaxyOpacity(1.0);
@@ -2049,6 +2583,8 @@ function switchView(index) {
         detailGroup.visible = false;
         orbitLinesGroup.visible = orbitsVisible;
         starfield.visible = true;
+        deepSpaceRefs.dome.visible = true;
+        deepSpaceRefs.mat.uniforms.uOpacity.value = 1.0;
         if (starfield.material.uniforms.uOpacity) starfield.material.uniforms.uOpacity.value = 1.0;
         galaxyRefs.group.visible = false;
         setGalaxyOpacity(0.0);
@@ -2068,7 +2604,11 @@ function switchView(index) {
         solarGroup.position.set(0, 0, 0);
         detailGroup.visible = true;
         starfield.visible = true;
+        deepSpaceRefs.dome.visible = true;
+        deepSpaceRefs.mat.uniforms.uOpacity.value = 1.0;
         if (starfield.material.uniforms.uOpacity) starfield.material.uniforms.uOpacity.value = 1.0;
+        if (starfield.material.uniforms.uDriftMix) starfield.material.uniforms.uDriftMix.value = 0.0;
+        helixDriftMix = 0;
         galaxyRefs.group.visible = false;
         setGalaxyOpacity(0.0);
         systemRoot.position.set(0, 0, 0);
@@ -2162,6 +2702,7 @@ if (isMobile) {
                 e.touches[0].clientY - e.touches[1].clientY
             );
             // Seed pinch expansion from current camera distance so pinching never jumps
+            cancelSolarEntryGlide();
             syncExpansionFromCurrentCamera();
             gestureZoomActive = true;
         }
@@ -2172,7 +2713,10 @@ if (isMobile) {
         if (e.touches.length === 1 && !wasMultiTouch) {
             const x = e.touches[0].clientX;
             const y = e.touches[0].clientY;
-            if (Math.hypot(x - touchDownX, y - touchDownY) > TAP_MOVE_THRESHOLD_PX) touchMoved = true;
+            if (Math.hypot(x - touchDownX, y - touchDownY) > TAP_MOVE_THRESHOLD_PX) {
+                touchMoved = true;
+                cancelSolarEntryGlide();
+            }
             const deltaX = x - touchStartX;
             const deltaY = y - touchStartY;
             const tSens = 0.012;
@@ -2246,8 +2790,6 @@ if (isMobile) {
                     switchView(BODY_TO_PLANET_VIEW[clickedIdx]);
                 } else if (lastSolarGalaxyBlend > 0.45 && isPointNearGalaxySun(touchDownX, touchDownY)) {
                     enterSolarGlide();
-                } else if (solarEntryGlide >= 1) {
-                    switchView(currentViewIndex + 1);
                 }
             } else {
                 returnFromDetailView();
@@ -2327,9 +2869,9 @@ window.addEventListener('wheel', (e) => {
         userZoomOffset = camera.position.z - baseZ;
         gestureZoomActive = false;
     }
-    // Exponential zoom scales smoothly at every distance (Mercury, Solar System, and Milky Way)
+    // Exponential zoom scales smoothly across the full gulf (Mercury -> Solar System -> interstellar void -> Milky Way)
     const currentTargetZ = Math.max(minZ, Math.min(maxGestureZ, baseZ + userZoomOffset));
-    const zoomFactor = Math.exp(e.deltaY * 0.0014);
+    const zoomFactor = Math.exp(e.deltaY * 0.0018);
     const nextZ = Math.max(minZ, Math.min(maxGestureZ, currentTargetZ * zoomFactor));
     userZoomOffset = nextZ - baseZ;
 }, { passive: false });
@@ -2394,12 +2936,10 @@ window.addEventListener('keydown', (e) => {
     } else if (e.key === 'ArrowLeft') {
         focusedPlanetIdx = -1;
         switchView(currentViewIndex - 1);
-    } else if (e.key.toLowerCase() === 'r') {
-        resetCameraState(true);
-        if (isMilkyWayView) systemRoot.rotation.set(GALAXY_DEFAULT_TILT_X, 0, 0);
-        else if (isSolarSystemView) systemRoot.rotation.set(DEFAULT_SOLAR_TILT_X, 0, 0);
     } else if (e.key.toLowerCase() === 'o') {
         setOrbitsVisible(!orbitsVisible);
+    } else if (e.key.toLowerCase() === 'h') {
+        setHelixEnabled(!helixEnabled);
     } else if (e.key >= '0' && e.key <= '9') {
         const idx = parseInt(e.key, 10);
         if (idx < PLANET_VIEWS.length) {
@@ -2418,11 +2958,9 @@ if (orbitsToggleBtn) {
     orbitsToggleBtn.addEventListener('click', () => setOrbitsVisible(!orbitsVisible));
 }
 
-resetBtn.addEventListener('click', () => {
-    resetCameraState(true);
-    if (isMilkyWayView) systemRoot.rotation.set(GALAXY_DEFAULT_TILT_X, 0, 0);
-    else if (isSolarSystemView) systemRoot.rotation.set(DEFAULT_SOLAR_TILT_X, 0, 0);
-});
+if (helixToggleBtn) {
+    helixToggleBtn.addEventListener('click', () => setHelixEnabled(!helixEnabled));
+}
 
 helpToggleBtn.addEventListener('click', () => {
     const isHidden = helpPanelEl.classList.toggle('hidden');
@@ -2437,6 +2975,7 @@ window.addEventListener('resize', () => {
     renderer.setPixelRatio(pr);
     composer.setSize(window.innerWidth, window.innerHeight);
     if (starfield.material.uniforms.uPixelRatio) starfield.material.uniforms.uPixelRatio.value = pr;
+    if (_helixDustMat && _helixDustMat.uniforms.uPixelRatio) _helixDustMat.uniforms.uPixelRatio.value = pr;
     if (galaxyRefs.uniforms.uPixelRatio) galaxyRefs.uniforms.uPixelRatio.value = pr;
     for (const dust of [beltRefs.mainDust, beltRefs.outerDust, beltRefs.innerDust]) {
         if (dust.material.uniforms.uPixelRatio) dust.material.uniforms.uPixelRatio.value = pr;
@@ -2820,22 +3359,28 @@ function animate() {
     const isFocusActive = isSolarSystemView && focusedPlanetIdx >= 0;
 
     if (isSolarSystemView) {
-        // Update planets & Sun
+        // Update planets & Sun: real CCW prograde orbits from North Ecliptic Pole + Venus retrograde spin
+        const helixSpeedMult = helixEnabled ? HELIX_ORBIT_SPEED_MULT : 1.0;
         for (let b = 0; b < BODIES.length; b++) {
             const body = BODIES[b];
-            orbitAngles[b] += body.speed * 0.008 * dtScale;
+            orbitAngles[b] -= body.speed * 0.008 * helixSpeedMult * dtScale;
             const a = orbitAngles[b];
             const ox = Math.cos(a) * body.orbitR;
             const oy = Math.sin(a) * body.orbitR * Math.sin(body.inc || 0);
             const oz = Math.sin(a) * body.orbitR;
             solarBodyGroups[b].position.set(ox, oy, oz);
-            solarBodyMeshes[b].rotation.y += (b === 0 ? 0.0018 : (0.003 + b * 0.0005)) * dtScale;
+            // Venus (b === 2) spins retrograde (clockwise from north); all other bodies spin prograde
+            const spinRate = b === 0 ? 0.0018 : (b === 2 ? -0.0012 : (0.003 + b * 0.0005));
+            solarBodyMeshes[b].rotation.y += spinRate * dtScale;
+        }
+        if (helixEnabled) {
+            updateHelixMotion(dt);
         }
 
-        // Update all 33 moons
+        // Update all 33 moons (prograde CCW; Triton keeps its real retrograde orbit)
         for (let i = 0; i < SOLAR_SYSTEM_MOONS.length; i++) {
             const m = SOLAR_SYSTEM_MOONS[i];
-            moonOrbitAngles[i] += m.orbitSpeed * 0.16 * dtScale;
+            moonOrbitAngles[i] -= m.orbitSpeed * 0.16 * dtScale;
             const pPos = solarBodyGroups[m.parentIdx].position;
             const ma = moonOrbitAngles[i];
             solarMoonMeshes[i].position.set(
@@ -2856,7 +3401,7 @@ function animate() {
 
         // Single eased cinematic dive straight into the glowing Sun beacon when clicked from Milky Way
         if (solarEntryGlide < 1) {
-            solarEntryGlide = Math.min(1, solarEntryGlide + dt * 0.72);
+            solarEntryGlide = Math.min(1, solarEntryGlide + dt * 0.56);
             const entryEase = solarEntryGlide < 0.5
                 ? 4 * solarEntryGlide * solarEntryGlide * solarEntryGlide
                 : 1 - Math.pow(-2 * solarEntryGlide + 2, 3) / 2;
@@ -2879,9 +3424,21 @@ function animate() {
             : smoothstep01((camera.position.z - SOLAR_TO_GALAXY_START_Z) / (SOLAR_TO_GALAXY_END_Z - SOLAR_TO_GALAXY_START_Z));
         lastSolarGalaxyBlend = galaxyBlend;
 
-        const starFade = 1.0 - smoothstep01((camera.position.z - SOLAR_TO_GALAXY_START_Z) / 1450);
-        if (starfield.material.uniforms.uOpacity) starfield.material.uniforms.uOpacity.value = focusedPlanetIdx >= 0 ? 1.0 : starFade;
-        starfield.visible = (focusedPlanetIdx >= 0) || starFade > 0.01;
+        const starFade = 1.0 - smoothstep01((camera.position.z - 4200) / 7200);
+        const skyOpacity = focusedPlanetIdx >= 0 ? 1.0 : starFade;
+        if (starfield.material.uniforms.uOpacity) starfield.material.uniforms.uOpacity.value = skyOpacity;
+        starfield.visible = skyOpacity > 0.01;
+        deepSpaceRefs.mat.uniforms.uOpacity.value = skyOpacity;
+        deepSpaceRefs.dome.visible = skyOpacity > 0.01;
+
+        // Smoothly stream ALL 14,000 real stars backward along -HELIX_TRAVEL_DIR when Helix is active
+        const targetDriftMix = (helixEnabled && galaxyBlend < 0.45) ? 1.0 : 0.0;
+        helixDriftMix += (targetDriftMix - helixDriftMix) * 0.08;
+        if (starfield.material.uniforms.uDriftMix) {
+            starfield.material.uniforms.uDriftMix.value = helixDriftMix;
+            starfield.material.uniforms.uDrift.value = helixStarDrift * 2.6;
+            starfield.material.uniforms.uTravelDir.value.copy(HELIX_TRAVEL_DIR);
+        }
 
         galaxyRefs.group.visible = galaxyBlend > 0.01;
         if (galaxyBlend > 0.01) {
@@ -2891,7 +3448,7 @@ function animate() {
             bloomPass.threshold = 0.78 + (0.82 - 0.78) * galaxyBlend;
             // Smoothly shift from locked on our Sun to centered on Sagittarius A* (galactic core),
             // keeping solarGroup mathematically locked at the exact center of the Sun beacon!
-            const centerBlend = smoothstep01((camera.position.z - 1800) / 2000);
+            const centerBlend = smoothstep01((camera.position.z - 6800) / 9200);
             galaxyRefs.group.position.set(
                 -GALAXY_SUN_POS.x * (1.0 - centerBlend),
                 -GALAXY_SUN_POS.y * (1.0 - centerBlend),
@@ -2907,12 +3464,13 @@ function animate() {
             bloomPass.strength = 0.36;
             bloomPass.threshold = 0.78;
         }
-        solarGroup.visible = focusedPlanetIdx >= 0 || camera.position.z < 2600;
+        solarGroup.visible = focusedPlanetIdx >= 0 || camera.position.z < 9200;
+        helixGroup.visible = helixEnabled && galaxyBlend < 0.45;
 
         // Gently blend tilt from elevated 3/4 Solar view to near-face-on Milky Way view
         if (solarEntryGlide >= 1) {
             const baseTiltX = DEFAULT_SOLAR_TILT_X + (GALAXY_DEFAULT_TILT_X - DEFAULT_SOLAR_TILT_X) * galaxyBlend;
-            if (!isFocusActive) ambientSpinY += dt * (galaxyBlend > 0.4 ? 0.008 : 0.025);
+            if (!isFocusActive && !helixEnabled) ambientSpinY += dt * (galaxyBlend > 0.4 ? 0.008 : 0.025);
             systemRoot.rotation.x += ((handRotation.x + baseTiltX) - systemRoot.rotation.x) * 0.18;
             systemRoot.rotation.y += ((handRotation.y + ambientSpinY) - systemRoot.rotation.y) * 0.18;
         }
@@ -2959,7 +3517,7 @@ function animate() {
 
         // Gently soften the Sun's outer corona when closely focused on a planet or zooming into Milky Way
         if (solarOuterCoronaMat && solarInnerCoronaMat) {
-            const coronaFade = focusedPlanetIdx > 0 ? 1.0 : (1.0 - smoothstep01((camera.position.z - 1400) / 2200));
+            const coronaFade = focusedPlanetIdx > 0 ? 1.0 : (1.0 - smoothstep01((camera.position.z - 1800) / 5200));
             const targetOuterOpacity = (focusedPlanetIdx > 0) ? 0.14 : coronaFade;
             const targetInnerOpacity = (focusedPlanetIdx > 0) ? 0.45 : coronaFade;
             solarOuterCoronaMat.opacity += (targetOuterOpacity - solarOuterCoronaMat.opacity) * 0.12;
@@ -2986,9 +3544,12 @@ function animate() {
             const fb = BODIES[focusedPlanetIdx];
             setTitleTheme(fb.name, fb.accent, 'Focused · Drag to orbit planet · Double-click for detail view · Esc to zoom out');
         } else if (galaxyBlend > 0.52) {
-            setTitleTheme('Milky Way', '#e8d4b0', 'Drag to rotate · Scroll in for Solar System · Click highlighted Sun');
+            setTitleTheme('Milky Way', '#e8d4b0', 'Sagittarius A* orbit · 230 km/s · Click highlighted Sun');
         } else if (pivotGlide >= 1) {
-            setTitleTheme('Solar System', '#ffbb55', 'Drag to rotate · Scroll out for Milky Way · Double-click a planet');
+            const solarSubtitle = helixEnabled
+                ? 'Galactic Motion · 230 km/s · 60.2° tilt · 230M yr orbit'
+                : 'Drag to rotate · Scroll out for Milky Way · Double-click a planet';
+            setTitleTheme('Solar System', '#ffbb55', solarSubtitle);
         }
     } else if (isMilkyWayView) {
         // Dedicated Milky Way tab: gentle galactic rotation around the central bar
@@ -3038,7 +3599,8 @@ function animate() {
         solarPointLight.position.copy(detailSunPos);
 
         if (detailPlanetMesh) {
-            detailPlanetMesh.rotation.y += 0.003 * dtScale;
+            const dView = PLANET_VIEWS[currentViewIndex];
+            detailPlanetMesh.rotation.y += (dView && dView.kind === 2 ? -0.0012 : 0.003) * dtScale;
         }
         if (detailSaturnRingMat && detailPlanetMesh) {
             detailPlanetMesh.getWorldPosition(_saturnWorldPos);
@@ -3046,7 +3608,7 @@ function animate() {
         }
         for (let i = 0; i < currentDetailMoons.length; i++) {
             const m = currentDetailMoons[i];
-            detailMoonAngles[i] += m.speed * 0.008 * dtScale;
+            detailMoonAngles[i] -= m.speed * 0.008 * dtScale;
             const a = detailMoonAngles[i];
             detailMoonMeshes[i].position.set(Math.cos(a) * m.orbitR, 0, Math.sin(a) * m.orbitR);
             detailMoonMeshes[i].rotation.y += 0.006 * dtScale;
@@ -3055,8 +3617,8 @@ function animate() {
         const view = PLANET_VIEWS[currentViewIndex];
         const { baseZ: baseCamZ, minZ: minCamZ, maxGestureZ } = getZoomRange(view);
         const targetCamZ = gestureZoomActive
-            ? Math.max(minCamZ, maxGestureZ * Math.pow(minCamZ / maxGestureZ, Math.min(activeExpansion / 2.2, 1.0)))
-            : Math.max(minCamZ, baseCamZ + userZoomOffset);
+            ? Math.max(minCamZ, Math.min(maxGestureZ, maxGestureZ * Math.pow(minCamZ / maxGestureZ, Math.min(activeExpansion / 2.2, 1.0))))
+            : Math.max(minCamZ, Math.min(maxGestureZ, baseCamZ + userZoomOffset));
         camera.position.z += (targetCamZ - camera.position.z) * 0.20;
         camera.position.x += (0 - camera.position.x) * 0.20;
         camera.position.y += (0 - camera.position.y) * 0.20;
