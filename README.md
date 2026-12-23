@@ -1,6 +1,9 @@
 # Celestial Particle: Hand-Tracked 3D Solar System
 
+<<<<<<< HEAD
 An interactive 3D solar system visualization built with **Three.js**, a custom **GLSL `ShaderMaterial`**, and **MediaPipe Hands** for optional webcam gesture navigation. Explore 130,000 dynamic particles, procedurally colored planets, Saturn's tilted rings, 33 moons, asteroid and Kuiper belts, and crisp inclined orbital paths.
+=======
+>>>>>>> 97a385bd717d2b2f8e62b274a76fe311223c5686
 
 ## Features
 
